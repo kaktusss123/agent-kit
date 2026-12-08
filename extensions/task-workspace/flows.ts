@@ -366,124 +366,68 @@ export async function ensureTaskRepo(
     }, target, opts.bootstrap);
   }
 
-  // 6. The task branch is absent. Resolve and validate a remote only now;
-  // local-only repositories can create directly from an explicit local base.
-  const remoteList = await git(sourceRoot, "remote");
-  if (!remoteList.ok) {
-    return {
-      status: "error",
-      message: `Failed to list configured remotes: ${remoteList.stderr.trim()}`,
-    };
-  }
-  const remotes = remoteList.stdout.split("\n").filter((r) => r);
-  let remote: string | undefined;
-  if (params.remote) {
-    if (!remotes.includes(params.remote)) {
-      return {
-        status: "error",
-        message: `Unknown remote ${params.remote}; configured remotes: ${remotes.length > 0 ? remotes.join(", ") : "none"}`,
-      };
-    }
-    remote = params.remote;
-  } else if (remotes.includes("origin")) {
-    remote = "origin";
-  } else if (remotes.length === 1) {
-    remote = remotes[0];
-  } else if (remotes.length > 1) {
-    return {
-      status: "remote_selection_required",
-      remotes,
-    };
-  } else if (!params.base_ref) {
-    return {
-      status: "base_selection_required",
-      reason:
-        "The task branch is absent and the source repository has no remotes; pass an explicit local base_ref.",
-      remotes: [],
-    };
-  }
-
-  // 6b. With a remote, perform one required successful fetch, then resolve
-  // against refreshed refs. Fail closed on fetch failure: stale remote refs
-  // never materialize a task branch.
-  if (remote) {
-    const fetchRes = await git(
-      sourceRoot,
-      "fetch",
-      "--prune",
-      "--no-prune-tags",
-      remote,
-    );
-    if (!fetchRes.ok) {
-      return {
-        status: "error",
-        message: `Fetch of ${remote} failed; refusing to create task branch from stale refs: ${fetchRes.stderr.trim()}`,
-      };
-    }
-    const remoteRef = await git(
+  // 5b. A secondary lane based on an existing local branch or local commit SHA
+  // (without an explicit remote) needs no remote selection or network fetch.
+  let localBaseSha: string | undefined;
+  if (params.slot && !params.remote && params.base_ref) {
+    const localBaseBranch = await git(
       sourceRoot,
       "show-ref",
       "--verify",
-      `refs/remotes/${remote}/${params.branch}`,
+      `refs/heads/${params.base_ref}`,
     );
-    if (remoteRef.ok) {
-      const remoteSha = remoteRef.stdout.split(/\s+/)[0];
-      await mkdir(workspaceDir, { recursive: true });
-      const add = await git(
+    if (localBaseBranch.ok) {
+      const sha = localBaseBranch.stdout.split(/\s+/)[0];
+      if (sha) localBaseSha = sha;
+    } else if (/^[0-9a-f]{7,40}$/i.test(params.base_ref)) {
+      const localBaseCommit = await git(
         sourceRoot,
-        "worktree",
-        "add",
-        "--track",
-        "-b",
-        params.branch,
-        target,
-        `${remote}/${params.branch}`,
+        "rev-parse",
+        "--verify",
+        `${params.base_ref}^{commit}`,
       );
-      if (!add.ok) {
-        return {
-          status: "error",
-          message: `Failed to create worktree from remote: ${add.stderr}`,
-        };
+      if (localBaseCommit.ok && localBaseCommit.stdout) {
+        localBaseSha = localBaseCommit.stdout;
       }
-      const inputRepo = await getInputRepoFacts(sourceAbs, sourceRoot, cwd, opts.taskRoot);
-      const headSha = await getRepoSha(target);
-      return await withBootstrap({
-        status: "created_from_remote",
-        task: identity,
-        worktree: target,
-        kind: params.slot ? "lane" : "canonical",
-        slot: params.slot ?? null,
-        branch: params.branch,
-        branchSource: "remote",
-        upstream: `${remote}/${params.branch}`,
-        remoteSha,
-        base: null,
-        inputRepo,
-        headSha,
-      }, target, opts.bootstrap);
     }
   }
 
-  // 6c. The task branch is absent locally and on the selected remote, or the
-  // repository is local-only — resolve the requested/default base.
   let baseSha: string;
   let baseRef: string;
 
-  if (params.base_ref) {
-    const baseRes = await git(sourceRoot, "rev-parse", params.base_ref);
-    if (!baseRes.ok) {
-      return {
-        status: "error",
-        message: `Invalid base ref: ${params.base_ref}`,
-      };
-    }
-    baseSha = baseRes.stdout;
+  if (localBaseSha && params.base_ref) {
+    baseSha = localBaseSha;
     baseRef = params.base_ref;
   } else {
-    // No explicit base reaches this branch only when a remote was selected.
-    // Refs were already refreshed by the required fetch in 6b; base selection
-    // must not trigger a second fetch for the same decision.
-    if (!remote) {
+    // 6. The task branch is absent. Resolve and validate a remote only now;
+    // local-only repositories can create directly from an explicit local base.
+    const remoteList = await git(sourceRoot, "remote");
+    if (!remoteList.ok) {
+      return {
+        status: "error",
+        message: `Failed to list configured remotes: ${remoteList.stderr.trim()}`,
+      };
+    }
+    const remotes = remoteList.stdout.split("\n").filter((r) => r);
+    let remote: string | undefined;
+    if (params.remote) {
+      if (!remotes.includes(params.remote)) {
+        return {
+          status: "error",
+          message: `Unknown remote ${params.remote}; configured remotes: ${remotes.length > 0 ? remotes.join(", ") : "none"}`,
+        };
+      }
+      remote = params.remote;
+    } else if (remotes.includes("origin")) {
+      remote = "origin";
+    } else if (remotes.length === 1) {
+      remote = remotes[0];
+    } else if (remotes.length > 1) {
+      return {
+        status: "remote_selection_required",
+        remotes,
+      };
+    } else if (!params.base_ref) {
       return {
         status: "base_selection_required",
         reason:
@@ -491,56 +435,143 @@ export async function ensureTaskRepo(
         remotes: [],
       };
     }
-    // Determine remote default branch
-    const symRef = await git(
-      sourceRoot,
-      "symbolic-ref",
-      `refs/remotes/${remote}/HEAD`,
-    );
-    let remoteDefault = "";
-    if (symRef.ok) {
-      remoteDefault = symRef.stdout.replace(
-        `refs/remotes/${remote}/`,
-        "",
+
+    // 6b. With a remote, perform one required successful fetch, then resolve
+    // against refreshed refs. Fail closed on fetch failure: stale remote refs
+    // never materialize a task branch.
+    if (remote) {
+      const fetchRes = await git(
+        sourceRoot,
+        "fetch",
+        "--prune",
+        "--no-prune-tags",
+        remote,
       );
+      if (!fetchRes.ok) {
+        return {
+          status: "error",
+          message: `Fetch of ${remote} failed; refusing to create task branch from stale refs: ${fetchRes.stderr.trim()}`,
+        };
+      }
+      const remoteRef = await git(
+        sourceRoot,
+        "show-ref",
+        "--verify",
+        `refs/remotes/${remote}/${params.branch}`,
+      );
+      if (remoteRef.ok) {
+        const remoteSha = remoteRef.stdout.split(/\s+/)[0];
+        await mkdir(workspaceDir, { recursive: true });
+        const add = await git(
+          sourceRoot,
+          "worktree",
+          "add",
+          "--track",
+          "-b",
+          params.branch,
+          target,
+          `${remote}/${params.branch}`,
+        );
+        if (!add.ok) {
+          return {
+            status: "error",
+            message: `Failed to create worktree from remote: ${add.stderr}`,
+          };
+        }
+        const inputRepo = await getInputRepoFacts(sourceAbs, sourceRoot, cwd, opts.taskRoot);
+        const headSha = await getRepoSha(target);
+        return await withBootstrap({
+          status: "created_from_remote",
+          task: identity,
+          worktree: target,
+          kind: params.slot ? "lane" : "canonical",
+          slot: params.slot ?? null,
+          branch: params.branch,
+          branchSource: "remote",
+          upstream: `${remote}/${params.branch}`,
+          remoteSha,
+          base: null,
+          inputRepo,
+          headSha,
+        }, target, opts.bootstrap);
+      }
+    }
+
+    // 6c. The task branch is absent locally and on the selected remote, or the
+    // repository is local-only — resolve the requested/default base.
+    if (params.base_ref) {
+      const baseRes = await git(sourceRoot, "rev-parse", params.base_ref);
+      if (!baseRes.ok) {
+        return {
+          status: "error",
+          message: `Invalid base ref: ${params.base_ref}`,
+        };
+      }
+      baseSha = baseRes.stdout;
+      baseRef = params.base_ref;
     } else {
-      // Fallback: git remote show
-      const show = await git(sourceRoot, "remote", "show", remote);
-      const m = show.stdout.match(/HEAD branch:\s*(\S+)/);
-      if (m) remoteDefault = m[1];
-    }
+      // No explicit base reaches this branch only when a remote was selected.
+      // Refs were already refreshed by the required fetch in 6b; base selection
+      // must not trigger a second fetch for the same decision.
+      if (!remote) {
+        return {
+          status: "base_selection_required",
+          reason:
+            "The task branch is absent and the source repository has no remotes; pass an explicit local base_ref.",
+          remotes: [],
+        };
+      }
+      // Determine remote default branch
+      const symRef = await git(
+        sourceRoot,
+        "symbolic-ref",
+        `refs/remotes/${remote}/HEAD`,
+      );
+      let remoteDefault = "";
+      if (symRef.ok) {
+        remoteDefault = symRef.stdout.replace(
+          `refs/remotes/${remote}/`,
+          "",
+        );
+      } else {
+        // Fallback: git remote show
+        const show = await git(sourceRoot, "remote", "show", remote);
+        const m = show.stdout.match(/HEAD branch:\s*(\S+)/);
+        if (m) remoteDefault = m[1];
+      }
 
-    if (!remoteDefault) {
-      return {
-        status: "error",
-        message: `Cannot determine remote default branch for ${remote}`,
-      };
-    }
+      if (!remoteDefault) {
+        return {
+          status: "error",
+          message: `Cannot determine remote default branch for ${remote}`,
+        };
+      }
 
-    const devRef = await git(
-      sourceRoot,
-      "show-ref",
-      "--verify",
-      `refs/remotes/${remote}/develop`,
-    );
-    if (remoteDefault !== "develop" && devRef.ok) {
-      return {
-        status: "base_selection_required",
-        remoteDefault,
-        developExists: true,
-      };
-    }
+      const devRef = await git(
+        sourceRoot,
+        "show-ref",
+        "--verify",
+        `refs/remotes/${remote}/develop`,
+      );
+      if (remoteDefault !== "develop" && devRef.ok) {
+        return {
+          status: "base_selection_required",
+          remoteDefault,
+          developExists: true,
+        };
+      }
 
-    const baseBranch = `${remote}/${remoteDefault}`;
-    const baseRes = await git(sourceRoot, "rev-parse", baseBranch);
-    if (!baseRes.ok) {
-      return {
-        status: "error",
-        message: `Cannot resolve base branch ${baseBranch}`,
-      };
+      const baseBranch = `${remote}/${remoteDefault}`;
+      const baseRes = await git(sourceRoot, "rev-parse", baseBranch);
+      if (!baseRes.ok) {
+        return {
+          status: "error",
+          message: `Cannot resolve base branch ${baseBranch}`,
+        };
+      }
+      baseSha = baseRes.stdout;
+      baseRef = baseBranch;
     }
-    baseSha = baseRes.stdout;
-    baseRef = baseBranch;
   }
   // Create branch from base
   await mkdir(workspaceDir, { recursive: true });

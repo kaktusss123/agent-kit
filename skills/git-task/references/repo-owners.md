@@ -2,9 +2,9 @@
 
 Deterministic contract of workspace-mode `subagent` spawns (subagents extension, workspace run layer). There is one child-agent surface: `subagent`. A spawn that passes `workspace` becomes the owner (RepoOwner) of that managed worktree and gains readiness validation, an enforced deadline, and the structured terminal envelope; the model never simulates them.
 
-## One owner per worktree
+## One active writer per worktree
 
-A managed physical worktree has at most one live RepoOwner on the host, independent of how many Pi processes exist. Distinct managed worktrees of the same repository can have independent owners; deliberate arena/swarm lanes require distinct branches and assigned integration ownership. The right to write is a local lease next to the task workspace:
+A managed physical worktree has at most one active writer (Main or a live RepoOwner) on the host, independent of how many Pi processes exist. Before writing directly into a managed worktree, Main checks `owner: free` in `task_status`; while Main is directly editing a worktree, Main does not dispatch a RepoOwner onto that same worktree; while a live RepoOwner holds a worktree, Main never writes there. Distinct managed worktrees of the same repository can have independent concurrent owners; deliberate arena, swarm, or parallel implementation lanes require distinct branches and assigned integration ownership. For RepoOwners, the right to write is a local lease next to the task workspace:
 
 - it is acquired before the child process exists and released only after the child has exited and the final Git read finished — cancellation, the run deadline, a hung stop, and a Main crash do not release it early;
 - the lease names the recording processes (Main and the dispatched child, each by pid and process start time), so a dead Main with a still-running child keeps the worktree locked, and a dead owner is recovered only when every recorded process is provably gone;
@@ -44,7 +44,7 @@ A terminal outcome retires the owner: the process is settled and its record keep
 
 ## Worker report contract
 
-Before `report_result(status=done)`, the finished state must be committed as a candidate commit, and the final verification must have run against the repository after that commit was created. Checks run before the commit remain development feedback; they do not replace the post-commit final verification. If verification, hooks, or repair changed repository state after the last commit, that state is a new candidate: commit it and verify it again before yielding.
+Every writer (Main or RepoOwner) follows the same completion ordering: before reporting `done` (or calling `report_result(status=done)`), the finished state must be committed as a candidate commit, and the final verification must have run against the repository after that commit was created. Checks run before the commit remain development feedback; they do not replace the post-commit final verification. If verification, hooks, or repair changed repository state after the last commit, that state is a new candidate: commit it and verify it again before yielding.
 
 The report itself is compact JSON, no raw test output:
 
@@ -65,7 +65,7 @@ Main reads this report as the owner's claim about the settled state and re-runs 
 
 ## Repair
 
-Repair means a NEW workspace spawn whose task begins with inspecting the existing worktree state (a previous owner may have partially mutated it). Never repair by editing another owner's repository directly and never by steering the settled owner — the tool rejects it.
+For small, localized repairs in a free managed worktree (`owner: free`), Main may apply the fix directly, commit a new candidate via `checkpoint_commit`, and run post-commit verification. For substantial or owner-scoped repairs, dispatch a NEW workspace spawn whose task begins with inspecting the existing worktree state (a previous owner may have partially mutated it). Never write into a worktree held by a live RepoOwner, and never steer a settled owner — the tool rejects it.
 
 ## Restrictions the runtime enforces
 

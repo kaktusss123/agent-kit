@@ -255,3 +255,236 @@ describe("ensure_task_repo protected branches", () => {
     expect(r.status).toBe("attached");
   });
 });
+
+describe("ensure_task_repo local secondary lanes", () => {
+  test("creates a secondary lane from a local canonical task branch without fetching (unreachable remote)", async () => {
+    const { source, taskRoot } = makeSourceRepo("lane-local-broken-remote");
+    sh(source, "git", "branch", "feat/canonical", "main");
+    const canonical = await ensureTaskRepo(
+      { branch: "feat/canonical", source_path: source },
+      source,
+      { taskRoot },
+    );
+    expect(canonical.status).toBe("attached");
+    const canonicalWorktree = (canonical as { worktree: string }).worktree;
+    writeFileSync(join(canonicalWorktree, "canonical.txt"), "slice base\n");
+    sh(canonicalWorktree, "git", "add", "canonical.txt");
+    sh(canonicalWorktree, "git", "commit", "-qm", "canonical base");
+    const canonicalSha = sh(canonicalWorktree, "git", "rev-parse", "HEAD");
+
+    // Break origin so any git fetch attempt would fail closed.
+    sh(source, "git", "remote", "set-url", "origin", "/nonexistent/unreachable-origin.git");
+
+    const lane = await ensureTaskRepo(
+      {
+        branch: "feat/canonical-slice-a",
+        source_path: source,
+        task: "feat/canonical",
+        slot: "slice-a",
+        base_ref: "feat/canonical",
+      },
+      source,
+      { taskRoot },
+    );
+
+    expect(lane.status).toBe("created");
+    expect((lane as { kind: string }).kind).toBe("lane");
+    expect((lane as { slot: string }).slot).toBe("slice-a");
+    expect((lane as { branchSource: string }).branchSource).toBe("base");
+    expect((lane as { upstream: string | null }).upstream).toBe(null);
+    expect((lane as { base: { ref: string; sha: string } }).base).toEqual({
+      ref: "feat/canonical",
+      sha: canonicalSha,
+    });
+    expect((lane as { headSha: string }).headSha).toBe(canonicalSha);
+  });
+
+  test("creates a secondary lane from a local branch without remote selection in a multi-remote repo", async () => {
+    const { source, taskRoot } = makeSourceRepo("lane-local-multi-remote", { withRemote: false });
+    sh(source, "git", "remote", "add", "upstream", "/nonexistent/upstream.git");
+    sh(source, "git", "remote", "add", "fork", "/nonexistent/fork.git");
+    sh(source, "git", "branch", "feat/canonical", "main");
+    const canonical = await ensureTaskRepo(
+      { branch: "feat/canonical", source_path: source },
+      source,
+      { taskRoot },
+    );
+    expect(canonical.status).toBe("attached");
+    const canonicalSha = sh(source, "git", "rev-parse", "feat/canonical");
+
+    const lane = await ensureTaskRepo(
+      {
+        branch: "feat/canonical-slice-b",
+        source_path: source,
+        task: "feat/canonical",
+        slot: "slice-b",
+        base_ref: "feat/canonical",
+      },
+      source,
+      { taskRoot },
+    );
+
+    expect(lane.status).toBe("created");
+    expect((lane as { kind: string }).kind).toBe("lane");
+    expect((lane as { slot: string }).slot).toBe("slice-b");
+    expect((lane as { base: { ref: string; sha: string } }).base).toEqual({
+      ref: "feat/canonical",
+      sha: canonicalSha,
+    });
+    expect((lane as { headSha: string }).headSha).toBe(canonicalSha);
+  });
+
+  test("creates a secondary lane from an existing local commit SHA without fetching", async () => {
+    const { source, taskRoot } = makeSourceRepo("lane-local-sha");
+    sh(source, "git", "branch", "feat/canonical", "main");
+    const canonical = await ensureTaskRepo(
+      { branch: "feat/canonical", source_path: source },
+      source,
+      { taskRoot },
+    );
+    expect(canonical.status).toBe("attached");
+    const fullSha = sh(source, "git", "rev-parse", "feat/canonical");
+    const shortSha = fullSha.slice(0, 10);
+
+    // Break origin so any fetch attempt would fail.
+    sh(source, "git", "remote", "set-url", "origin", "/nonexistent/unreachable-origin.git");
+
+    const laneFull = await ensureTaskRepo(
+      {
+        branch: "feat/canonical-sha-full",
+        source_path: source,
+        task: "feat/canonical",
+        slot: "sha-full",
+        base_ref: fullSha,
+      },
+      source,
+      { taskRoot },
+    );
+    expect(laneFull.status).toBe("created");
+    expect((laneFull as { base: { ref: string; sha: string } }).base).toEqual({
+      ref: fullSha,
+      sha: fullSha,
+    });
+    expect((laneFull as { headSha: string }).headSha).toBe(fullSha);
+
+    const laneShort = await ensureTaskRepo(
+      {
+        branch: "feat/canonical-sha-short",
+        source_path: source,
+        task: "feat/canonical",
+        slot: "sha-short",
+        base_ref: shortSha,
+      },
+      source,
+      { taskRoot },
+    );
+    expect(laneShort.status).toBe("created");
+    expect((laneShort as { base: { ref: string; sha: string } }).base).toEqual({
+      ref: shortSha,
+      sha: fullSha,
+    });
+    expect((laneShort as { headSha: string }).headSha).toBe(fullSha);
+  });
+
+  test("secondary lane with an explicit remote still validates and fetches", async () => {
+    const { source, taskRoot } = makeSourceRepo("lane-explicit-remote");
+    sh(source, "git", "branch", "feat/canonical", "main");
+    const canonical = await ensureTaskRepo(
+      { branch: "feat/canonical", source_path: source },
+      source,
+      { taskRoot },
+    );
+    expect(canonical.status).toBe("attached");
+    const before = worktreeCount(source);
+
+    const unknownRemote = await ensureTaskRepo(
+      {
+        branch: "feat/canonical-bad-remote",
+        source_path: source,
+        task: "feat/canonical",
+        slot: "bad-remote",
+        base_ref: "feat/canonical",
+        remote: "upstream",
+      },
+      source,
+      { taskRoot },
+    );
+    expect(unknownRemote.status).toBe("error");
+    expect(String((unknownRemote as { message: string }).message)).toContain(
+      "Unknown remote upstream",
+    );
+    expect(worktreeCount(source)).toBe(before);
+
+    sh(source, "git", "remote", "set-url", "origin", "/nonexistent/unreachable-origin.git");
+    const brokenExplicit = await ensureTaskRepo(
+      {
+        branch: "feat/canonical-fetch-remote",
+        source_path: source,
+        task: "feat/canonical",
+        slot: "fetch-remote",
+        base_ref: "feat/canonical",
+        remote: "origin",
+      },
+      source,
+      { taskRoot },
+    );
+    expect(brokenExplicit.status).toBe("error");
+    expect(String((brokenExplicit as { message: string }).message)).toContain(
+      "Fetch of origin failed",
+    );
+    expect(worktreeCount(source)).toBe(before);
+  });
+
+  test("secondary lane with remote-tracking base_ref or omitted base_ref still fetches", async () => {
+    const { source, remote, taskRoot } = makeSourceRepo("lane-remote-fetch");
+    sh(source, "git", "branch", "feat/canonical", "main");
+    const canonical = await ensureTaskRepo(
+      { branch: "feat/canonical", source_path: source },
+      source,
+      { taskRoot },
+    );
+    expect(canonical.status).toBe("attached");
+
+    const staleSha = sh(source, "git", "rev-parse", "origin/main");
+    const firstRemoteSha = publishRemoteCommit(remote, "main", "lane-remote-1.txt");
+    expect(firstRemoteSha).not.toBe(staleSha);
+
+    const laneFromTracking = await ensureTaskRepo(
+      {
+        branch: "feat/lane-tracking",
+        source_path: source,
+        task: "feat/canonical",
+        slot: "tracking",
+        base_ref: "origin/main",
+      },
+      source,
+      { taskRoot },
+    );
+    expect(laneFromTracking.status).toBe("created");
+    expect((laneFromTracking as { base: { ref: string; sha: string } }).base).toEqual({
+      ref: "origin/main",
+      sha: firstRemoteSha,
+    });
+    expect((laneFromTracking as { headSha: string }).headSha).toBe(firstRemoteSha);
+
+    const secondRemoteSha = publishRemoteCommit(remote, "main", "lane-remote-2.txt");
+    expect(secondRemoteSha).not.toBe(firstRemoteSha);
+
+    const laneOmittedBase = await ensureTaskRepo(
+      {
+        branch: "feat/lane-default",
+        source_path: source,
+        task: "feat/canonical",
+        slot: "default-base",
+      },
+      source,
+      { taskRoot },
+    );
+    expect(laneOmittedBase.status).toBe("created");
+    expect((laneOmittedBase as { base: { ref: string; sha: string } }).base).toEqual({
+      ref: "origin/main",
+      sha: secondRemoteSha,
+    });
+    expect((laneOmittedBase as { headSha: string }).headSha).toBe(secondRemoteSha);
+  });
+});

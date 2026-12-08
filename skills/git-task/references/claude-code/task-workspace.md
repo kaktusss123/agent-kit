@@ -42,6 +42,6 @@ Managed Claude Code settings can forbid non-managed hooks (`allowManagedHooksOnl
 
 When Bash runs in a sandbox that cannot write the task root (`ensure`/`remove-lane`/`teardown` fail with `EPERM`/`Operation not permitted` on a path under it), do not retry, relocate the task root, or create worktrees by hand. Hand the user the exact `! agent-kit task <op> '<json>'` command, then continue from its JSON output. Status, commit, and work inside an existing worktree are affected only if the sandbox forbids that worktree too; report which path was refused.
 
-## Mutation in subagents
+## Mutation inside managed worktrees
 
-`agent-kit task status` / `ensure` are Main's calls. Repository mutation inside the managed worktree is done by RepoOwner subagents per `references/claude-code/repo-owners.md`.
+`agent-kit task status` / `ensure` are Main's calls. Inside a managed worktree, Main may edit directly when delegation is unnecessary (following absolute paths, `git -C <managed worktree>`, `agent-kit task commit`, and post-commit verification) or dispatch a RepoOwner subagent per `references/claude-code/repo-owners.md`, keeping at most one active writer per physical worktree.

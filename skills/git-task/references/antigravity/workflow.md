@@ -29,7 +29,8 @@ them verbatim and never substitute a hand-created worktree.
 
 When the terminal sandbox is enabled, `Workspace: "inherit"` preserves the
 parent's workspace and permission scopes. Passing a path in a prompt does not
-grant access to it. Before dispatching a RepoOwner:
+grant access to it. Before writing directly inside a managed worktree or
+dispatching a RepoOwner:
 
 1. If the worktree is outside the writable scope, grant `write_file` (which
    also covers reading) for the exact path returned by `agent-kit task ensure`:
@@ -66,11 +67,27 @@ Antigravity provides `define_subagent`, `invoke_subagent`, `send_message`, and
 `manage_subagents`. Subagents run asynchronously and wake Main when they
 finish or reply — do not poll in a loop.
 
-### Defining and dispatching RepoOwners
+### Direct edits vs RepoOwner delegation
 
 Main owns discovery, user decisions, the canonical specification, review, and
-integration. Repository mutation goes through RepoOwner subagents — Main never
-edits task repositories itself.
+integration. Managed worktrees are mandatory — never edit the primary checkout.
+Enforce at most one active writer (Main or a live `repo-owner`) per physical
+worktree (including path aliases):
+
+- **Direct edits by Main**: Main may edit directly inside a free managed
+  worktree (using absolute paths, `cd <worktree> && ...` / `git -C <worktree>`,
+  `agent-kit task commit`, and post-commit final verification before `done`)
+  for single-repository local or medium changes, tight interactive iteration,
+  localized review repairs, and integrating clean secondary lane branches into
+  the canonical worktree. While Main is editing directly, do not dispatch a
+  `repo-owner` onto that worktree; while a live `repo-owner` holds a worktree,
+  Main never writes there.
+- **Dispatch a RepoOwner** when delegation pays for itself: multi-repository
+  work, context protection (large implementations, noisy builds/debugging, or
+  long autonomous runs such as `skill://full-send`), parallel writing slices
+  inside one repository (`skill://swarm`, `skill://arena`, or independent
+  feature slices via named secondary lanes), or explicit model/process
+  isolation.
 
 Before dispatching the first owner in a session, define the `repo-owner`
 subagent type once with `define_subagent` (use the exact parameter casing
@@ -114,10 +131,11 @@ them in a `Subagents` array):
   skills (`implementation`, `tdd`, `verification-design`) and checks, and the
   checkpoint + post-commit verification contract.
 
-Enforce at most one live owner per physical worktree (including path aliases).
-Independent repositories — or deliberate named arena/swarm lanes with distinct
-managed worktrees, branches, and outputs — may run in parallel. Dependent
-owners wait for the upstream contract-fixing checkpoint.
+Enforce at most one active writer (Main or a live owner) per physical worktree
+(including path aliases). Independent repositories — or deliberate named arena,
+swarm, or parallel implementation lanes with distinct managed worktrees,
+branches, and outputs — may run in parallel. Dependent owners wait for the
+upstream contract-fixing checkpoint.
 
 ### Questions, continuation, and read-only subagents
 
@@ -125,14 +143,18 @@ owners wait for the upstream contract-fixing checkpoint.
   reviewers (during `/dev`) use `invoke_subagent` with `TypeName: "research"`
   using the active `invoke_subagent` schema, bounded to the absolute managed
   worktree path in the prompt. Never let an implementing owner review its own
-  candidate.
+  candidate; when Main implemented the change directly, Main has author bias,
+  so the bar for requesting a fresh read-only reviewer on non-trivial changes
+  is lower.
 - If an owner stops with a `blocked` question, resolve it in Main or ask the
   user, then continue the SAME owner via `send_message` with its conversation
   ID in `Recipient` and the answer in `Message`. Do not spawn a fresh owner
   for an open question.
-- Repair of a settled candidate uses a fresh `repo-owner` that first inspects
-  the current worktree state — never Main or the reviewer patching the
-  candidate.
+- Repair of a settled candidate uses either a localized direct edit by Main in
+  the free managed worktree (followed by a new `agent-kit task commit` and
+  post-commit verification) or a fresh `repo-owner` that first inspects the
+  current worktree state for substantial or owner-scoped repairs. Reviewers
+  never edit code.
 
 ## Settled-state verification (replaces `git_facts`)
 
@@ -147,9 +169,9 @@ git --no-optional-locks -C <absolute-worktree> status --short
 
 Verify that `HEAD` moved to a new commit on the task branch, the worktree is
 clean (no untracked non-ignored files), and the primary checkout has no new
-task changes. Review the diff against the dispatched base per
-`skill://code-review` and make an explicit own-review versus independent
-fresh-context reviewer decision.
+task changes (apply the same post-commit check after direct Main edits too).
+Review the diff against the dispatched base per `skill://code-review` and make
+an explicit own-review versus independent fresh-context reviewer decision.
 
 ## Guard and manual discipline
 
