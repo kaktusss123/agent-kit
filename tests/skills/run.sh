@@ -179,15 +179,17 @@ for agent in "$SELF_DIR"/claude-code/agents/*.md; do
 	[ "$agent_bad" -eq 0 ] && ok "$name: skill links resolve"
 done
 
-# --- git-task: ownership is per physical worktree, including explicit lanes ---
+# --- git-task: single active writer per physical worktree, flexible delegation ---
 
-if grep -q 'at most one live RepoOwner per physical worktree' "$SKILLS/git-task/SKILL.md" && \
-	grep -q 'Main does not edit task repositories itself' "$SKILLS/git-task/SKILL.md" && \
-	grep -q 'arena or swarm lanes may have separate owners for the same repository' "$SKILLS/git-task/SKILL.md" && \
-	! grep -qE 'implements directly|/move|dispatch exactly one RepoOwner per writable repository' "$SKILLS/git-task/SKILL.md"; then
-	ok "git-task: one owner per physical worktree, explicit same-repo lanes, no Main edits"
+if grep -q 'at most one active writer (Main or a live RepoOwner) per physical worktree' "$SKILLS/git-task/SKILL.md" && \
+	grep -q 'never mutate the primary checkout' "$SKILLS/git-task/SKILL.md" && \
+	grep -q 'Main may edit directly inside a free managed worktree' "$SKILLS/git-task/SKILL.md" && \
+	grep -q 'Dispatch a RepoOwner' "$SKILLS/git-task/SKILL.md" && \
+	grep -q 'independent parallel implementation slices' "$SKILLS/git-task/SKILL.md" && \
+	! grep -qE 'Main does not edit task repositories itself|Main never edits task repositories|every repository mutation goes through a RepoOwner|/move|dispatch exactly one RepoOwner per writable repository' "$SKILLS/git-task/SKILL.md"; then
+	ok "git-task: single active writer per physical worktree, managed worktrees only, flexible Main/RepoOwner routing, explicit same-repo lanes"
 else
-	bad "git-task: preserve per-worktree ownership and route explicit same-repo lanes through owners"
+	bad "git-task: preserve per-worktree single writer, no primary edits, Main direct edits in managed worktrees, justified RepoOwner delegation, and explicit same-repo lanes"
 fi
 
 if grep -q 'role=explore' "$SELF_DIR/prompts/spec.md" && \

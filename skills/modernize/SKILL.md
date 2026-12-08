@@ -21,7 +21,7 @@ Before any rebase choose and explain one disposition:
 
 ## Authorized update
 
-Use `skill://git-task` for a managed worktree and owner; never create a raw temporary writing worktree or edit another owner's checkout. Record the pre-rebase remote head and preserve intended behavior and author/co-author metadata. Rebase or rework against the current intended base, resolve conflicts against current invariants, inspect `git range-diff` and the final diff, and check that neither intent nor already-landed behavior was lost or duplicated. Stop on a material product disagreement rather than guessing.
+Route authorized updates through `skill://git-task` in a managed worktree (direct Main edits in a free managed worktree or a RepoOwner when warranted, preserving at most one active writer per physical worktree); never create a raw temporary writing worktree or edit another live owner's checkout. Record the pre-rebase remote head and preserve intended behavior and author/co-author metadata. Rebase or rework against the current intended base, resolve conflicts against current invariants, inspect `git range-diff` and the final diff, and check that neither intent nor already-landed behavior was lost or duplicated. Stop on a material product disagreement rather than guessing.
 
 Commit the candidate through `skill://git-commit`, then verify the final candidate using `skill://verification-design`. An update does not silently authorize pushing: if push is separately granted, use a lease tied to the recorded remote head on the assigned branch only, and never overwrite another live writer. On lease failure reassess, not unconditional force. Follow `skill://change-request` for separately authorized publication; do not post comments or merge without authority.
 

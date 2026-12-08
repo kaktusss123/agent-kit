@@ -34,13 +34,16 @@ not mislabeled as a missing workspace.
   a time.
 - **`ensure_task_repo`** — attach a source repo to the task workspace as a git
   worktree. Reuses existing worktrees, attaches existing local branches before
-  considering remotes, or fetches and creates from remote branches/defaults. A
-  local-only repository can create a task branch from an explicit local
-  `base_ref`; without one it returns `base_selection_required`. When remote
-  resolution is needed, explicit remote names must match a configured remote;
-  existing local branches ignore the remote because it is irrelevant. Protected
-  default development branches (`main`, `master`, `develop`) are refused as task
-  branches. Never forces, resets, or detaches.
+  considering remotes, creates secondary lanes (`slot` + `task`) directly from
+  an existing local branch or local commit SHA `base_ref` without remote
+  selection or `git fetch` (unless `remote` is explicitly passed), or fetches
+  and creates from remote branches/defaults. A local-only repository can create
+  a task branch from an explicit local `base_ref`; without one it returns
+  `base_selection_required`. When remote resolution is needed, explicit remote
+  names must match a configured remote; existing local branches ignore the
+  remote because it is irrelevant. Protected default development branches
+  (`main`, `master`, `develop`) are refused as task branches. Never forces,
+  resets, or detaches.
 - **`remove_task_lane`** — safely remove one clean secondary lane from its
   managed task workspace (canonical worktrees rejected; non-force only).
 - **`checkpoint_commit`** — stage exact paths and commit within a repository.

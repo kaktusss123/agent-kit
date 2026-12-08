@@ -16,10 +16,13 @@ relative to that skill directory. Shared skills do not move with `CODEX_HOME`.
   only when available (v2 catalogs use `send_message` / `followup_task` instead
   of v1 messaging/continuation; use the actual exposed schema). There is no Pi workspace-spawn protocol, report tool,
   automatic deadline, readiness signal, ownership envelope, or model-role binding.
-  Missing delegation blocks implementation: report it, never edit the primary.
+  Missing delegation blocks work that requires delegation (multi-repo
+  orchestration, parallel lanes, or independent review), not single-repo direct
+  edits inside a managed worktree; never edit the primary checkout.
 - Treat every child as read-only unless explicitly assigned the sole owner role
-  for an absolute physical managed worktree. Distinct deliberate lanes may have
-  separate owners for one repository; Main never competes for writes.
+  for an absolute physical managed worktree. Enforce at most one active writer
+  (Main or a live owner) per physical worktree; distinct deliberate lanes may
+  have separate owners for one repository.
 - Installed hooks are not proof of active protection. Review/trust non-managed
   hooks explicitly through `/hooks`; do not edit config or bypass trust yourself.
   Disabled/untrusted hooks, host errors/timeouts, absolute Git executables, shell

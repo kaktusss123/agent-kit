@@ -56,11 +56,11 @@
 
 # Git task discipline
 
-* Never make task-generated changes in the primary checkout; task work goes through the managed task-workspace runtime (`skill://git-task`).
+* Never make task-generated changes in the primary checkout; task work goes through the managed task-workspace runtime (`skill://git-task`) with at most one active writer per physical worktree.
 * Never invent a ticket or a `base_ref`; both come only from an explicit user/SPEC/task decision. When neither ticket nor branch exists, ask whether ticketless work is authorized before blocking, unless an explicitly assigned autonomous mode already grants it and the repository does not require a real tracker ticket.
 * A guard block is a routing failure, never authorization to reproduce the same mutation through eval, Python, shell, sed/cp, or another agent.
 * Raw `git commit --no-verify` is forbidden everywhere; the only hook-bypass path is `checkpoint_commit`'s deferred hook verification after a real, current hook failure.
-* A RepoOwner that changed repository state may yield `done` only from a committed candidate that was finally verified after that commit; any later repository change means a new candidate commit and a new final verification.
+* Any writer (Main or a RepoOwner) that changed repository state may report work `done` only from a committed candidate (via `checkpoint_commit` / `agent-kit task commit`) that was finally verified after that commit; any later repository change means a new candidate commit and a new final verification.
 
 # Autonomous task routing
 

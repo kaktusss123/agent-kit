@@ -5,7 +5,7 @@ description: "Use when the user requests a council of selected models to indepen
 
 # Council
 
-Orchestrate independent assessments, not a separate review engine. For code, use `skill://code-review` and its verdict and evidence contract; a council round is one assessment per participant, not a nested full review-loop per participant. Repairs follow `skill://git-task` through a fresh managed owner. Do not write to a checkout while any participant reviews it.
+Orchestrate independent assessments, not a separate review engine. For code, use `skill://code-review` and its verdict and evidence contract; a council round is one assessment per participant, not a nested full review-loop per participant. Repairs follow `skill://git-task` inside a free managed worktree (localized fixes directly by Main or a fresh managed owner inspecting settled state for substantial or owner-scoped repairs), followed by a new candidate commit and post-commit verification. Reviewers and council seats never edit code; do not write to a checkout while any participant reviews it.
 
 ## Intake
 

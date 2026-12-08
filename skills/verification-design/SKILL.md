@@ -5,7 +5,7 @@ description: "Design the smallest trustworthy verification plan for a software c
 
 # Verification design
 
-A verification check earns its place only if it can falsify a meaningful claim. In a task workflow (`skill://git-task`), a RepoOwner loads this when changing observable behavior, before choosing the checks.
+A verification check earns its place only if it can falsify a meaningful claim. In a task workflow (`skill://git-task`), whoever edits the managed worktree (Main or a RepoOwner) loads this when changing observable behavior, before choosing the checks.
 
 ## Discover existing checks first
 

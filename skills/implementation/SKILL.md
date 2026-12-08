@@ -5,7 +5,7 @@ description: "Use when: implementing a code change from a request or spec, inclu
 
 # Implementation
 
-Implement the intended behavior against the real codebase, not a remembered plan of the codebase. In a task workflow (`skill://git-task`), a RepoOwner loads this before the first edit.
+Implement the intended behavior against the real codebase, not a remembered plan of the codebase. In a task workflow (`skill://git-task`), whoever edits the managed worktree (Main or a RepoOwner) loads this before the first edit.
 
 ## Start grounded
 

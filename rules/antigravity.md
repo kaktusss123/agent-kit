@@ -43,8 +43,9 @@ Read this binding before the shared rules below: Pi and Claude Code names in
   - Continue a waiting or blocked owner with `send_message` using its
     conversation ID as `Recipient` and the answer as `Message`.
   - There is no Pi ownership lease, readiness handshake, enforced deadline, or
-    automatic `git_facts` envelope. Main enforces at most one live owner per
-    physical worktree and reads settled Git facts itself.
+    automatic `git_facts` envelope. Main enforces at most one active writer
+    (Main or a live `RepoOwner`) per physical worktree and reads settled Git
+    facts itself.
 - Routing guard boundary: the `agent-kit` plugin's `PreToolUse` hook guards
   Antigravity file-writing tools (`write_file`, `edit_file`, `write_to_file`,
   `replace_file_content`, `multi_replace_file_content`) against writes to a

@@ -31,16 +31,26 @@ Use the native agent tools exposed by this Codex session (`spawn_agent`,
 of CLI 0.166.0). The v2 catalog exposes `send_message` / `followup_task` for
 messaging/continuation instead; use the actual tool schema in your session,
 not invented aliases. Some catalogs namespace these tools.
-If delegation is unavailable, report implementation as blocked; do not silently
-implement in Main or the primary checkout. Do not assume Pi `subagent` ops,
+If delegation is unavailable, report work that requires delegation (multi-repo
+orchestration, parallel lanes, or independent review) as blocked; single-repo
+direct edits by Main inside a managed worktree remain allowed, while
+primary-checkout edits remain forbidden. Do not assume Pi `subagent` ops,
 model-role aliases, workspace parameters or runtime report tools exist.
 
 Main owns discovery, user decisions, the canonical specification, review and
-integration. Normally dispatch one repository owner per writable repository;
-for deliberate named arena or swarm lanes, dispatch at most one live owner per
-physical managed worktree with `spawn_agent`, including when lanes share a
-repository. Establish the repository's canonical worktree before creating lanes;
-assign separate branches, outputs and integration ownership. Its assignment must state the absolute managed worktree,
+integration. Managed worktrees are mandatory — never mutate the primary
+checkout. Main may edit directly inside a free canonical managed worktree
+(using absolute paths, `cd <worktree> && ...` / `git -C <worktree>`,
+`agent-kit task commit`, and post-commit final verification) for single-repo
+local or medium changes, tight interactive iteration, localized review repairs,
+and integrating clean secondary lane branches. Dispatch native owner agents
+with `spawn_agent` when delegation pays for itself (multi-repository work,
+context protection on large or noisy runs, parallel writing slices inside one
+repository via named lanes, or isolation). For deliberate named arena, swarm,
+or independent parallel implementation lanes, dispatch at most one live owner
+per physical managed worktree, including when lanes share a repository.
+Establish the repository's canonical worktree before creating lanes; assign
+separate branches, outputs and integration ownership. Its assignment must state the absolute managed worktree,
 allowed repository, intent/SPEC path, base, constraints, required checks and
 checkpoint/post-commit verification. Tell it to read local project rules,
 `implementation`, `verification-design`, and the Codex checkpoint binding.
@@ -50,8 +60,11 @@ checkpoint must precede a dependent owner's mutations.
 Read-only researchers/reviewers are separate fresh agents explicitly forbidden
 from mutation. Do not pass model configuration unless requested by the user.
 Codex has no Pi ownership lease, readiness handshake, enforced deadline, terminal
-report envelope or `git_facts`. At most one active owner per physical worktree
-(including path aliases) is a controller policy, not a cross-process lease: keep its thread ID; a wait timeout is not settlement or permission to
+report envelope or `git_facts`. At most one active writer (Main or a live
+owner) per physical worktree (including path aliases) is a controller policy,
+not a cross-process lease: never write directly while a live owner holds the
+worktree, never dispatch an owner onto a worktree Main is actively editing, and
+keep its thread ID; a wait timeout is not settlement or permission to
 start another writer. Use `send_input` for clarifications/steering, `wait_agent`
 to wait for the same run, and `resume_agent` only when continuing a closed thread.
 In the v2 catalog use `send_message` for active-thread messages and
@@ -59,10 +72,12 @@ In the v2 catalog use `send_message` for active-thread messages and
 Close finished agents with `close_agent` when exposed. Do not assume stopping a thread rolled
 back any writes. Inspect state before a replacement owner starts.
 
-Owners report `done`, `partial` or `blocked`, changed paths, commands/results,
-remaining gaps and contract conflicts in their final message. `done` requires a
-checkpoint followed by final verification of that exact committed candidate;
-a later change requires a new checkpoint and verification. Ask the user only
+Every writer (Main and owners) follows the same completion ordering: `done`
+requires a checkpoint commit via `agent-kit task commit` followed by final
+verification of that exact committed candidate; a later change requires a new
+checkpoint and verification. Owners additionally report `done`, `partial` or
+`blocked`, changed paths, commands/results, remaining gaps and contract
+conflicts in their final message. Ask the user only
 for decisions Main cannot already resolve.
 
 Before accepting an owner, Main reads settled facts itself:
@@ -77,9 +92,13 @@ Verify the task branch, candidate commit, upstream and clean state. Unknown or
 unavailable dirty facts are not evidence of cleanliness. Review the actual diff
 against the dispatched base per `skill://code-review`. Make an explicit own-review
 versus independent fresh-context review decision. Substantial changes normally
-need an independent read-only reviewer; it must not be the implementing owner.
-Repair uses a fresh owner that first inspects current state, never Main or the
-reviewer editing the candidate. A missing notification is not permission to
+need an independent read-only reviewer; it must not be the implementing owner,
+and when Main implemented the change directly, author bias lowers the bar for
+requesting one on non-trivial changes. Small, localized repairs may be applied
+directly by Main in the free managed worktree (followed by a new checkpoint
+commit and post-commit verification); substantial or owner-scoped repairs use a
+fresh owner that first inspects current state. Reviewers never edit the
+candidate. A missing notification is not permission to
 redispatch blindly: inspect the original thread and worktree first.
 
 ## Guard and manual fallback
