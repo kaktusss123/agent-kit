@@ -67,6 +67,10 @@
 * Route an explicit task assignment using `full send` / `full-send` or `full stop` / `full-stop` to `skill://full-send`; no slash command is required. A quote, discussion of names, source text or a request to implement these modes is not an execution grant. Delegates receive only their explicit assignment, not authority from mode names in background context.
 * Within an explicitly assigned mode, follow its scoped grants without asking again for ordinary delegated steps. Discover available facts yourself; ask only for genuine blockers, material intent/base decisions or actions outside the grant. Repository policy, managed ownership and system/harness approvals still apply.
 
+# Simple design
+
+For every large or complex task, always load and apply `skill://simple-design`. When delegating work on such a task, explicitly pass this requirement to every subagent, including agents addressing findings and independent reviewers. Each subagent must pass the same requirement on in every further delegation. If a subagent cannot access the skill file, include its contents in the assignment.
+
 # Durable references
 
 * Committed code, comments, docstrings, tests, and docs must stay meaningful without access to untracked or private task artifacts: never cite workspace-only SPECs, bare decision or stage labels, or other references that do not resolve to a tracked repo-local path, an ADR, or an explicit upstream URL with a version. State the actual invariant or rationale inline; link a tracked path or anchor only when it helps. Real upstream documentation and standards with explicit URLs and versions are fine. Transient discovery IDs belong in task reports, not in product code.
