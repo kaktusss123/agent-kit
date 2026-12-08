@@ -14,7 +14,7 @@ stdin. Pass absolute paths. Each `run_command` starts a fresh shell session.
 | --- | --- |
 | `status` | `{ "path": "<repo-or-worktree>" }` (optional path) |
 | `ensure` | `{ "branch": "<task branch>", "source_path": "<repo>" }`; optional authorized `base_ref`, `remote`; secondary lanes additionally `task`, `slot` |
-| `remove-lane` | `{ "task": "<identity>", "path": "<lane>" }` |
+| `remove-lane` | `{ "task": "<identity>", "path": "<lane>" }` (removes the clean worktree and attempts safe `git branch -d`; returns `branch_delete_blocked` if Git refuses non-force deletion, leaving the branch intact) |
 | `teardown` | `{ "task": "<identity>" }` |
 | `commit` | See `$HOME/.gemini/config/skills/git-commit/references/antigravity/checkpoint.md` |
 | `current` | `{ "cwd": "<absolute path>", "selections": [] }` (read-only projection) |
@@ -145,7 +145,10 @@ upstream contract-fixing checkpoint.
   worktree path in the prompt. Never let an implementing owner review its own
   candidate; when Main implemented the change directly, Main has author bias,
   so the bar for requesting a fresh read-only reviewer on non-trivial changes
-  is lower.
+  is lower. Read-only research reviewers cannot execute test runners that write
+  temp files into the repository (such as Vite/Vitest `.vite-temp`); pass
+  Main's settled post-commit test evidence and avoid asking the reviewer to run
+  write-requiring test commands.
 - If an owner stops with a `blocked` question, resolve it in Main or ask the
   user, then continue the SAME owner via `send_message` with its conversation
   ID in `Recipient` and the answer in `Message`. Do not spawn a fresh owner
