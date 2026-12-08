@@ -487,4 +487,79 @@ describe("ensure_task_repo local secondary lanes", () => {
     });
     expect((laneOmittedBase as { headSha: string }).headSha).toBe(secondRemoteSha);
   });
+
+  test("canonical worktree creation with an existing local branch base_ref still fetches and fails closed on unreachable remote", async () => {
+    const { source, taskRoot } = makeSourceRepo("canonical-local-base-fetches");
+    sh(source, "git", "branch", "feat/local-base", "main");
+    sh(source, "git", "remote", "set-url", "origin", "/nonexistent/unreachable-origin.git");
+    const before = worktreeCount(source);
+
+    const r = await ensureTaskRepo(
+      {
+        branch: "feat/new-canonical",
+        source_path: source,
+        base_ref: "feat/local-base",
+      },
+      source,
+      { taskRoot },
+    );
+
+    expect(r.status).toBe("error");
+    expect(String((r as { message: string }).message)).toContain("Fetch of origin failed");
+    expect(worktreeCount(source)).toBe(before);
+    expect(sh(source, "git", "branch", "--list", "feat/new-canonical")).toBe("");
+    expect(existsSync(taskRoot) ? readdirSync(taskRoot) : []).toEqual([]);
+  });
+
+  test("secondary lane with a non-commit hex object SHA does not take the local-commit fast path and fails validation", async () => {
+    const { source, taskRoot } = makeSourceRepo("lane-non-commit-sha");
+    sh(source, "git", "branch", "feat/canonical", "main");
+    const canonical = await ensureTaskRepo(
+      { branch: "feat/canonical", source_path: source },
+      source,
+      { taskRoot },
+    );
+    expect(canonical.status).toBe("attached");
+    const before = worktreeCount(source);
+
+    const treeSha = sh(source, "git", "rev-parse", "HEAD^{tree}");
+    const blobSha = sh(source, "git", "rev-parse", "HEAD:README.md");
+
+    // With a reachable remote, the local-commit fast path rejects the non-commit SHA and normal creation fails cleanly.
+    const fromTree = await ensureTaskRepo(
+      {
+        branch: "feat/canonical-tree-base",
+        source_path: source,
+        task: "feat/canonical",
+        slot: "tree-base",
+        base_ref: treeSha,
+      },
+      source,
+      { taskRoot },
+    );
+    expect(fromTree.status).toBe("error");
+    expect(String((fromTree as { message: string }).message)).toContain(
+      "Failed to create worktree with branch",
+    );
+    expect(worktreeCount(source)).toBe(before);
+    expect(sh(source, "git", "branch", "--list", "feat/canonical-tree-base")).toBe("");
+
+    // With an unreachable remote, falling through the local-commit fast path attempts git fetch instead of creating locally.
+    sh(source, "git", "remote", "set-url", "origin", "/nonexistent/unreachable-origin.git");
+    const fromBlob = await ensureTaskRepo(
+      {
+        branch: "feat/canonical-blob-base",
+        source_path: source,
+        task: "feat/canonical",
+        slot: "blob-base",
+        base_ref: blobSha,
+      },
+      source,
+      { taskRoot },
+    );
+    expect(fromBlob.status).toBe("error");
+    expect(String((fromBlob as { message: string }).message)).toContain("Fetch of origin failed");
+    expect(worktreeCount(source)).toBe(before);
+    expect(sh(source, "git", "branch", "--list", "feat/canonical-blob-base")).toBe("");
+  });
 });
