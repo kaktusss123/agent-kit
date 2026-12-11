@@ -9,7 +9,7 @@ Main is the task controller: it owns task intent, user decisions, orchestration,
 
 Work per `skill://git-task`:
 
-- Resolve or continue the task identity and reuse the existing canonical managed worktree(s).
+- Check `task_status` first: if the target repository is already a linked worktree (`isLinkedWorktree: true`), reuse it directly on its branch without asking for a ticket or creating a second worktree. Otherwise resolve or continue the task identity and reuse/establish the canonical managed worktree(s).
 - Load and follow `SPEC.md` from the task workspace when it exists.
 - Edit directly in a free canonical managed worktree (`owner: free` in `task_status`) for single-repo local/medium work, localized repairs, and lane integration; dispatch RepoOwner(s) via `subagent` op `spawn` with `workspace=<worktree>` when delegation pays off (multi-repo, context protection, parallel lanes for arena/swarm/independent slices, or model/process isolation). Assign integration ownership and respect dependencies.
 - Commit candidates via `skill://git-commit` and verify AFTER that commit (for both Main and RepoOwners). Consume structured results, perform task-level review and integration verification, handle `needs_input` per the runtime protocol, and repair directly for localized fixes or through a fresh owner inspecting current state for substantial repairs.

@@ -23,10 +23,13 @@ Read `$HOME/.gemini/config/skills/git-task/SKILL.md` and its
 first. Resolve `skill://<name>` through
 `$HOME/.gemini/config/skills/<name>/SKILL.md`.
 
-- Resolve or continue the task identity and reuse the existing canonical
-  managed worktree(s) (`agent-kit task status`, `agent-kit task ensure`). Load
-  and follow `SPEC.md` from the task workspace when it exists. Never use the
-  primary checkout for task writes.
+- Check `agent-kit task status` first: if the target repository is already a
+  linked worktree (`isLinkedWorktree: true`, `MANAGED_TASK_WORKTREE` or
+  `OTHER_LINKED_WORKTREE`), work directly in that worktree on its branch without
+  asking for a ticket or creating a second worktree. Otherwise resolve or
+  continue the task identity and establish/reuse the canonical managed
+  worktree(s) (`agent-kit task ensure`). Load and follow `SPEC.md` from the task
+  workspace when it exists. Never use the primary checkout for task writes.
 - Verify or request scoped access to each managed worktree and its Git
   metadata before editing directly or dispatching a RepoOwner, following the
   workflow binding.

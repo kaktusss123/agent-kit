@@ -9,7 +9,7 @@ Main is the task controller: it owns task intent, user decisions, orchestration,
 
 Work per `skill://git-task` (Claude Code contracts: its `references/claude-code/`):
 
-- Resolve or continue the task identity and reuse the existing canonical managed worktree(s) (`agent-kit task status`, `agent-kit task ensure`).
+- Check `agent-kit task status` first: if the target repository is already a linked worktree (`isLinkedWorktree: true`), reuse it directly on its branch without asking for a ticket or creating a second worktree. Otherwise resolve or continue the task identity and reuse/establish the canonical managed worktree(s) (`agent-kit task ensure`).
 - Load and follow `SPEC.md` from the task workspace when it exists.
 - Edit directly in a free canonical managed worktree (absolute paths, `git -C <worktree>`, `agent-kit task commit`) for single-repo local/medium work, localized repairs, and lane integration; dispatch `repo-owner` Agent-tool subagents when delegation pays off (multi-repo, context protection, parallel lanes for arena/swarm/independent slices, or isolation). Assign integration ownership and respect dependencies.
 - After each owner returns, read the objective git facts with `agent-kit task status` before trusting its report; continue an owner's question with SendMessage. Every writer commits via `agent-kit task commit` and verifies AFTER that commit; repair directly for localized fixes or through a fresh owner inspecting current state for substantial repairs.
