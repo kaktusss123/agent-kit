@@ -23,11 +23,12 @@ before any Pi runtime references. Resolve `skill://<name>` through
 `$HOME/.gemini/config/skills/<name>/SKILL.md`.
 
 - Check `agent-kit task status` first: if the target repository is already a
-  linked worktree (`isLinkedWorktree: true`), reuse it directly on its branch
-  without asking for a ticket or creating a second worktree. Otherwise resolve
-  or continue the task identity and establish the canonical managed worktree(s)
-  with `agent-kit task ensure` before substantive repository analysis. Never
-  invent a ticket or `base_ref`.
+  linked worktree (`isLinkedWorktree: true`) on a non-protected branch (not
+  `main`/`master`/`develop` and not detached `HEAD`), reuse it directly on its
+  branch without asking for a ticket or creating a second worktree. Otherwise
+  resolve or continue the task identity and establish the canonical managed
+  worktree(s) with `agent-kit task ensure` before substantive repository
+  analysis. Never invent a ticket or `base_ref`.
 - Once the worktree exists, repository evidence comes from the managed
   worktree: read files and run inspection commands by its explicit absolute
   path, or give bounded read-only research subagents (`invoke_subagent` with

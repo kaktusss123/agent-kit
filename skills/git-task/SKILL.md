@@ -44,8 +44,8 @@ If a required deterministic capability is missing on this install (tool absent, 
 
 First check whether the target repository checkout is already a linked worktree (`task_status` / `agent-kit task status` reports `isLinkedWorktree: true`, i.e. `MANAGED_TASK_WORKTREE` or `OTHER_LINKED_WORKTREE`, such as a worktree created by the session host or user):
 
-- If `isLinkedWorktree: true` (and the checkout is not on a protected default branch `main`/`master`/`develop`): use that linked worktree and its branch directly — do not ask for a ticket, do not ask for `base_ref`, and do not create a second worktree with `ensure_task_repo`. Single-writer discipline and `skill://git-commit` checkpoints still apply.
-- Only when the target checkout is `PRIMARY_CHECKOUT` (`isLinkedWorktree: false`) — or when adding another repository whose checkout is `PRIMARY_CHECKOUT` — resolve task identity below and materialize a managed worktree.
+- If `isLinkedWorktree: true` on a non-protected branch (`branch` is non-empty and not `main`/`master`/`develop`): use that linked worktree and its branch directly — do not ask for a ticket, do not ask for `base_ref`, and do not create a second worktree with `ensure_task_repo`. Single-writer discipline and `skill://git-commit` checkpoints still apply.
+- Otherwise (`PRIMARY_CHECKOUT` with `isLinkedWorktree: false`, a linked worktree on a protected branch `main`/`master`/`develop` or detached `HEAD`, or when adding another repository that is not already a reusable linked worktree) — resolve task identity below and materialize a managed worktree.
 
 Never invent a ticket. Resolve in order:
 
@@ -62,7 +62,7 @@ Never invent a ticket. Resolve in order:
 
 ## Establish the worktree
 
-If the target checkout is already a linked worktree (`isLinkedWorktree: true`, `MANAGED_TASK_WORKTREE` or `OTHER_LINKED_WORKTREE`), reuse that linked worktree directly as the task's write target without creating a second worktree. Otherwise establish a canonical managed worktree for each repository that the task will write, through the task-workspace runtime; never treat the primary (source) checkout as the task's write target. Inspect the runtime's self-describing facts about the input repository and never mutate that input checkout. Handle ambiguity by asking, never by forcing.
+If the target checkout is already a linked worktree (`isLinkedWorktree: true`, `MANAGED_TASK_WORKTREE` or `OTHER_LINKED_WORKTREE`) on a non-protected branch (not `main`/`master`/`develop` and not detached `HEAD`), reuse that linked worktree directly as the task's write target without creating a second worktree. Otherwise establish a canonical managed worktree for each repository that the task will write, through the task-workspace runtime; never treat the primary (source) checkout as the task's write target. Inspect the runtime's self-describing facts about the input repository and never mutate that input checkout. Handle ambiguity by asking, never by forcing.
 
 The primary checkout is never used for task-generated mutation: while a task workspace exists for a repository, the deterministic mutation guard blocks tracked-file writes and mutating git commands aimed outside the managed worktree (typical routing mistakes — not a security boundary), and primary-checkout commits are rejected. This is protection, not an obstacle to route around.
 

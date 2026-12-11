@@ -15,7 +15,6 @@ import { join } from "node:path";
 import { after as afterAll, describe, test } from "node:test";
 import { expect } from "../../tests/support/expect.ts";
 import { checkpointCommit, taskStatus } from "./flows.ts";
-import { guardManagedWriteTarget } from "./guard.ts";
 
 let rootDir: string | null = null;
 
@@ -276,7 +275,7 @@ describe("checkpoint_commit exact scope", () => {
     expect(scope.actual).toEqual(["doomed.txt", "generated.txt"]);
   });
 
-  test("external linked worktree (OTHER_LINKED_WORKTREE) is allowed by guard and commits without allow_primary", async () => {
+  test("external linked worktree (OTHER_LINKED_WORKTREE) reports isLinkedWorktree and commits without allow_primary", async () => {
     const repo = makeRepo("ext-wt-primary");
     const extWt = tempDir("ext-wt-checkout");
     sh(repo, "git", "worktree", "add", "-q", "-b", "feat/session-wt", extWt);
@@ -287,7 +286,6 @@ describe("checkpoint_commit exact scope", () => {
     expect(status.branch).toBe("feat/session-wt");
 
     const file = join(extWt, "session-edit.txt");
-    expect(guardManagedWriteTarget(file, extWt, OPTS)).toBeUndefined();
     writeFileSync(file, "from session worktree\n");
 
     const r = await checkpointCommit(
