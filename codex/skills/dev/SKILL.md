@@ -10,8 +10,13 @@ Use the named/agreed task; ask if there is none. Read
 binding first. Resolve `skill://<name>` through
 `$HOME/.agents/skills/<name>/SKILL.md`; no Pi mechanics are required.
 
-- Reuse canonical managed worktrees through `agent-kit task status` / `ensure`;
-  load the task's `SPEC.md` when present. Never use the primary for task writes.
+- Check `agent-kit task status` first: if the target repository is already a
+  linked worktree (`isLinkedWorktree: true`) on a non-protected branch (not
+  `main`/`master`/`develop` and not detached `HEAD`), reuse it directly on its
+  branch without asking for a ticket or creating a second worktree. Otherwise
+  reuse or establish canonical managed worktrees through `agent-kit task
+  status` / `ensure`. Load the task's `SPEC.md` when present. Never use the
+  primary checkout for task writes.
 - Enforce at most one active writer (Main or a live owner) per physical managed
   worktree. Main may edit directly inside a free canonical managed worktree
   (absolute paths, `git -C <worktree>`, `agent-kit task commit`, post-commit
