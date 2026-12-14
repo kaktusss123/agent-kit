@@ -10,9 +10,8 @@ oh-my-pi's `ask` (reference contract) and shared by every role:
   On RPC-mode mains it degrades to the standard pi extension UI dialogs,
   speaking the ask-v2 wire format (each select option is a JSON string with
   `kind`/`label`/`desc`/`preview`/`rec` plus one `kind: meta` item per
-  dialog; replies match emitted strings verbatim). The review step offers
-  per-question revise, submit, and revise-all — the summary itself is not
-  selectable. Without any interactive UI (print/json/headless) the tool fails
+  dialog; replies match emitted strings verbatim). Answering the final question
+  submits immediately without an extra review screen. Without any interactive UI (print/json/headless) the tool fails
   closed — it returns an explicit unavailable error and never pretends
   someone answered. Cancelling (explicit interrupt, dismissed dialog, or
   three unknown RPC replies) aborts the agent turn (OMP parity) and carries
@@ -41,9 +40,8 @@ oh-my-pi's `ask` (reference contract) and shared by every role:
 
 Each `rpcFallbackAsk` call creates one opaque UUID (36 characters) in the
 optional `invocationId` property of its `kind: "meta"` wire items. It stays
-unchanged across questions, multi-select toggles, free-form input back,
-review, per-question revision and revise-all. Identical repeated calls get
-different IDs. Clients can scope drafts by session, invocation and question;
+unchanged across questions, multi-select toggles, and free-form input back.
+Identical repeated calls get different IDs. Clients can scope drafts by session, invocation and question;
 the current RPC request ID still addresses each response.
 
 This is runtime metadata only: it is not a model argument, answer, visible

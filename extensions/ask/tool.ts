@@ -27,7 +27,6 @@ import {
 } from "./contract.ts";
 import { AskSchema } from "./ask-schema.ts";
 import {
-	reviewLines,
 	type QuestionAnswer,
 	toResults,
 } from "./core.ts";
@@ -370,10 +369,7 @@ function isRecommendedOption(question: AskQuestion, optionIndex: number): boolea
 type FallbackAction =
 	| { type: "option"; optionIndex: number }
 	| { type: "other" }
-	| { type: "done" }
-	| { type: "revise"; questionIndex: number }
-	| { type: "revise-all" }
-	| { type: "submit" };
+	| { type: "done" };
 
 interface FallbackDialog {
 	title: string;
@@ -435,56 +431,11 @@ function questionDialog(
 }
 
 /**
- * Review dialog v2: the answer summary is NOT selectable — it travels in
- * the revise-q `desc` fields for display only. Selectable rows are exactly
- * one revise-q per question, submit, and revise-all.
- */
-function reviewDialog(
-	questions: AskQuestion[],
-	answers: ReadonlyArray<QuestionAnswer | undefined>,
-	invocationId?: string,
-): FallbackDialog {
-	const summaries = reviewLines(
-		{ index: 0, mode: "review", cursor: 0, answers: [...answers], otherText: "" },
-		questions,
-	);
-	const items: AskWireItem[] = [
-		{
-			v: 1,
-			kind: "meta",
-			label: "ask-v2 review",
-			qid: "review",
-			...(invocationId !== undefined ? { invocationId } : {}),
-			i: questions.length,
-			n: questions.length,
-		},
-	];
-	const actions: Array<FallbackAction | undefined> = [undefined];
-	questions.forEach((question, k) => {
-		items.push({
-			v: 1,
-			kind: "revise-q",
-			label: `Revise Q${k + 1}`,
-			desc: summaries[k],
-			q: k,
-			qid: question.id,
-		});
-		actions.push({ type: "revise", questionIndex: k });
-	});
-	items.push({ v: 1, kind: "submit", label: "Submit answers" });
-	actions.push({ type: "submit" });
-	items.push({ v: 1, kind: "revise-all", label: "Revise answers" });
-	actions.push({ type: "revise-all" });
-	return finalizeDialog("Review your answers", items, actions);
-}
-
-/**
  * Degraded ask for hosts without a custom TUI surface (e.g. RPC mode): one
- * select dialog per question (re-opening on multi toggles), a text input for
- * free-form answers, and a final review step with per-question revise.
- * Behavior parity with the rich dialog is intentional; presentation is up to
- * the renderer reading the ask-v2 wire items. No Chat control exists on any
- * surface (ZAVOD-30 D7).
+ * select dialog per question (re-opening on multi toggles) and a text input for
+ * free-form answers. Completing the final question submits immediately without
+ * an extra confirmation/review dialog. Presentation is up to the renderer
+ * reading the ask-v2 wire items. No Chat control exists on any surface.
  */
 export async function rpcFallbackAsk(
 	ui: FallbackUi,
@@ -498,7 +449,7 @@ export async function rpcFallbackAsk(
 		answers[index] = answer;
 	};
 	// Every cancellation carries the answers collected so far (same shape as
-	// results) so the transcript can render them (ZAVOD-30 §2.5).
+	// results) so the transcript can render them.
 	const cancelled = (): AskOutcome => ({
 		kind: "cancelled",
 		partialResults: toResults(questions, answers),
@@ -508,44 +459,7 @@ export async function rpcFallbackAsk(
 		const result = await askOneFallback(ui, i, question, answers, writeAnswer, signal, questions.length, invocationId);
 		if (result === "cancelled") return cancelled();
 	}
-	// Review before submit.
-	let unknownReviews = 0;
-	while (true) {
-		const dialog = reviewDialog(questions, answers, invocationId);
-		const choice = await ui.select(dialog.title, dialog.options, { signal });
-		if (choice === undefined) return cancelled();
-		const action = dialog.actions[dialog.options.indexOf(choice)];
-		if (!action) {
-			// A hostile/broken client returning unknown strings must not get an
-			// infinite dialog loop; and it must never select anything either.
-			if (++unknownReviews >= 3) return cancelled();
-			continue;
-		}
-		unknownReviews = 0;
-		if (action.type === "submit") {
-			return { kind: "answers", results: toResults(questions, answers) };
-		}
-		if (action.type === "revise" || action.type === "revise-all") {
-			// Addressed revise re-asks only that question; revise-all walks
-			// every question from the start. Either way the other answers
-			// are preserved; afterwards the dialog returns to review.
-			const targets =
-				action.type === "revise" ? [action.questionIndex] : questions.map((_, k) => k);
-			let stop: AskOutcome | undefined;
-			for (const k of targets) {
-				const result = await askOneFallback(ui, k, questions[k]!, answers, writeAnswer, signal, questions.length, invocationId);
-				if (result === "cancelled") {
-					stop = cancelled();
-					break;
-				}
-			}
-			if (stop) return stop;
-			continue;
-		}
-		// "option"/"other"/"done" actions can never appear on a review
-		// dialog; treat them as unknown (defensive, keeps the mapper total).
-		if (++unknownReviews >= 3) return cancelled();
-	}
+	return { kind: "answers", results: toResults(questions, answers) };
 }
 
 async function askOneFallback(
