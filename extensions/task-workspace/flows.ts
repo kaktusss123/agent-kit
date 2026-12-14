@@ -9,11 +9,15 @@
  * attachment (e.g. details), and error catching.
  */
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { mkdir } from "node:fs/promises";
-import { existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { mkdir, readdir } from "node:fs/promises";
+import { existsSync, lstatSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import {
+  checkBranchMerged,
   classifyPath,
   commonDirFromPointer,
+  computePatchScanFloor,
+  couldBeDirOrSymlink,
+  createPatchIdCache,
   expandPath,
   findGitRoot,
   getInputRepoFacts,
@@ -29,15 +33,28 @@ import {
   isLinkedWorktree,
   laneIdentity,
   legacyTaskWorkspacePath,
+  mapConcurrent,
   parseLaneName,
   parseWorktreePaths,
   percentTaskWorkspacePath,
   realpath,
+  resolveCommonDirFromPointer,
+  resolveRepoMergeContext,
   resolveTaskWorkspacePath,
   scanTaskWorkspaces,
   taskWorkspacePath,
+  type MergeMethod,
+  type PatchIdCache,
+  type RepoMergeContext,
 } from "./git.ts";
-import type { OwnerView } from "./owner-lock.ts";
+import { decodeTaskWorkspaceName } from "./workspace-path.ts";
+import {
+  describeOwner,
+  OWNER_DIR_NAME,
+  ownerRecordPath,
+  removeDeadOwnerRecord,
+  type OwnerView,
+} from "./owner-lock.ts";
 import type { BootstrapConfig } from "./bootstrap.ts";
 import type { BootstrapResult, DirtyState, FactsScope, LinkedWorktreeFact } from "./types.ts";
 
@@ -757,6 +774,29 @@ interface TeardownRepoGroup {
  *  layout is not one ensure_task_repo could have produced (real nested
  *  repositories, unexpected directories, or a common dir inside the
  *  workspace — none of these may be deleted by a runtime flow). */
+function isDirentDirectory(
+  parentDir: string,
+  entry: {
+    name: string;
+    isDirectory(): boolean;
+    isSymbolicLink(): boolean;
+    isFile(): boolean;
+    isFIFO(): boolean;
+    isSocket(): boolean;
+    isBlockDevice(): boolean;
+    isCharacterDevice(): boolean;
+  },
+): boolean {
+  if (entry.isDirectory()) return true;
+  if (entry.isSymbolicLink() || !couldBeDirOrSymlink(entry)) return false;
+  // DT_UNKNOWN fallback (Linux XFS ftype=0, NFS, FUSE): never follow symlinks.
+  try {
+    return lstatSync(join(parentDir, entry.name)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 async function collectTeardownFacts(
   workspace: string,
 ): Promise<{ ok: true; groups: Map<string, TeardownRepoGroup>; artifacts: string[] } | { ok: false; refusal: Record<string, unknown> }> {
@@ -766,9 +806,24 @@ async function collectTeardownFacts(
   const nestedRepos: string[] = [];
   const badCommon: string[] = [];
   const linkedCandidates: { name: string; path: string; gitContent: string }[] = [];
-  for (const entry of readdirSync(workspace, { withFileTypes: true })) {
+  let dirEntries;
+  try {
+    dirEntries = readdirSync(workspace, { withFileTypes: true });
+  } catch (error) {
+    return {
+      ok: false,
+      refusal: {
+        status: "workspace_layout_rejected",
+        nestedRepositories: [],
+        unexpectedDirectories: [],
+        commonDirInsideWorkspace: [],
+        reason: `Refusing teardown: cannot read workspace directory ${workspace}: ${(error as Error).message}`,
+      },
+    };
+  }
+  for (const entry of dirEntries) {
     const child = join(workspace, entry.name);
-    if (!entry.isDirectory()) {
+    if (!isDirentDirectory(workspace, entry)) {
       artifacts.push(entry.name);
       continue;
     }
@@ -834,7 +889,15 @@ async function collectTeardownFacts(
 export async function teardownTaskRepo(
   params: { task: string },
   ctxCwd: string,
-  opts: { taskRoot: string },
+  opts: {
+    taskRoot: string;
+    /** Internal option used by `pruneTaskWorkspaces({ include_gone: true })` to allow removing clean, unowned branches whose upstream is `[gone]`. */
+    allowUpstreamGone?: boolean;
+    /** Internal option used by `pruneTaskWorkspaces` to bind teardown to the exact inspected workspace directory. */
+    exactWorkspace?: string;
+    /** Internal immutable target-SHA patch-id cache reused across sequential `prune --apply` teardowns. */
+    patchIdCache?: PatchIdCache;
+  },
 ) {
   // 0. Resolve the workspace: the task identity maps to a directory that
   // must be a DIRECT child of the task root — never the root itself, never
@@ -844,7 +907,7 @@ export async function teardownTaskRepo(
     return { status: "error", message: "Task identity is required." };
   }
   const taskRoot = realpath(opts.taskRoot);
-  const workspace = realpath(resolveTaskWorkspacePath(params.task, taskRoot));
+  const workspace = realpath(opts.exactWorkspace ?? resolveTaskWorkspacePath(params.task, taskRoot));
   if (dirname(workspace) !== taskRoot || workspace === taskRoot) {
     return {
       status: "error",
@@ -889,7 +952,6 @@ export async function teardownTaskRepo(
   // process owner is never removed from under that owner. A record whose
   // processes are provably dead is not a blocker; it is cleaned up after the
   // removal (see step 6).
-  const { describeOwner, removeDeadOwnerRecord } = await import("./owner-lock.ts");
   const ownedWorktrees: { name: string; path: string; owner: OwnerView }[] = [];
   for (const w of allWorktrees) {
     const owner = describeOwner(taskRoot, realpath(w.path));
@@ -940,20 +1002,37 @@ export async function teardownTaskRepo(
     };
   }
 
-  // 4. Non-force merge guard: every task branch must already be contained
-  // in its upstream (when set) or in the common repo's HEAD — the same
-  // condition a non-force `git branch -d` enforces. Refuse up front so a
-  // refusal never leaves a partially torn-down workspace behind.
+  // 4. Merge guard: every task branch must be proven merged into its upstream
+  // (existing) or an integration target via ancestor, squash patch-id match,
+  // or per-commit cherry/rebase patch-id match (pure local Git, zero forge API).
+  // Refuse up front so a refusal never leaves a partially torn-down workspace behind.
   const unmerged: { repo: string; branch: string; target: string | null }[] = [];
+  const mergeProof = new Map<
+    string,
+    { method: MergeMethod | "upstream_gone"; target: string | null; needsForceDelete: boolean }
+  >();
   for (const group of groups.values()) {
-    const head = await git(group.commonDir, "rev-parse", "HEAD");
+    const mergeCtx = await resolveRepoMergeContext(group.commonDir);
     for (const w of group.worktrees) {
-      const target = w.upstream ?? (head.ok ? head.stdout : null);
-      const merged = target
-        ? await git(group.commonDir, "merge-base", "--is-ancestor", w.branch, target)
-        : { ok: false };
-      if (!merged.ok) {
-        unmerged.push({ repo: group.commonDir, branch: w.branch, target });
+      const res = await checkBranchMerged(group.commonDir, w.branch, w.headSha, mergeCtx, {
+        mode: "teardown",
+        upstream: w.upstream,
+        patchIdCache: opts.patchIdCache,
+      });
+      if (res.merged) {
+        mergeProof.set(w.path, {
+          method: res.method,
+          target: res.target,
+          needsForceDelete: res.needsForceDelete,
+        });
+      } else if (opts.allowUpstreamGone && res.upstreamGone) {
+        mergeProof.set(w.path, {
+          method: "upstream_gone",
+          target: w.upstream,
+          needsForceDelete: true,
+        });
+      } else {
+        unmerged.push({ repo: group.commonDir, branch: w.branch, target: res.target });
       }
     }
   }
@@ -964,15 +1043,24 @@ export async function teardownTaskRepo(
       workspace,
       branches: unmerged,
       reason:
-        "Refusing teardown: a task branch has commits not contained in its upstream or base HEAD. Push, merge, or delete the branch explicitly; teardown is non-force and nothing was removed.",
+        "Refusing teardown: a task branch has commits not contained in its upstream or integration branches (checked via ancestor, squash patch-id, and per-commit patch-id matching). Push, merge, or delete the branch explicitly; nothing was removed.",
     };
   }
 
   // 5. Execute per repo: remove that repo's worktrees (non-force), then
-  // delete its branches (non-force), then prune stale registrations.
+  // delete its branches (non-force `-d` for standard ancestors; SHA-verified
+  // `-D` only for proven squash/cherry/remote-merged or explicitly authorized
+  // upstream-gone branches), then prune stale registrations.
   const tornDown: {
     repo: string;
-    worktrees: { name: string; path: string; branch: string; headSha: string }[];
+    worktrees: {
+      name: string;
+      path: string;
+      branch: string;
+      headSha: string;
+      mergedBy: MergeMethod | "upstream_gone";
+      mergedInto: string | null;
+    }[];
     branches: string[];
   }[] = [];
   for (const group of groups.values()) {
@@ -994,7 +1082,29 @@ export async function teardownTaskRepo(
     }
     const deletedBranches: string[] = [];
     for (const w of group.worktrees) {
-      const del = await git(group.commonDir, "branch", "-d", w.branch);
+      const proof = mergeProof.get(w.path)!;
+      let del: { ok: boolean; stdout: string; stderr: string };
+      if (proof.needsForceDelete) {
+        // Re-verify the branch ref still points at the exact inspected SHA before `-D`.
+        const curSha = await git(group.commonDir, "rev-parse", "--verify", "--quiet", `refs/heads/${w.branch}`);
+        if (!curSha.ok || curSha.stdout !== w.headSha) {
+          return {
+            status: "branch_delete_blocked",
+            task: params.task,
+            workspace,
+            repo: group.commonDir,
+            branch: w.branch,
+            deletedBranches,
+            reason:
+              "Branch HEAD moved during teardown; refusing to force-delete an unverified commit.",
+            note:
+              "Partial teardown: the branch was not force-deleted and the workspace directory was kept. Inspect, then rerun teardown_task_repo.",
+          };
+        }
+        del = await git(group.commonDir, "branch", "-D", w.branch);
+      } else {
+        del = await git(group.commonDir, "branch", "-d", w.branch);
+      }
       if (!del.ok) {
         return {
           status: "branch_delete_blocked",
@@ -1013,12 +1123,17 @@ export async function teardownTaskRepo(
     await git(group.commonDir, "worktree", "prune");
     tornDown.push({
       repo: group.commonDir,
-      worktrees: group.worktrees.map((w) => ({
-        name: w.name,
-        path: w.path,
-        branch: w.branch,
-        headSha: w.headSha,
-      })),
+      worktrees: group.worktrees.map((w) => {
+        const proof = mergeProof.get(w.path)!;
+        return {
+          name: w.name,
+          path: w.path,
+          branch: w.branch,
+          headSha: w.headSha,
+          mergedBy: proof.method,
+          mergedInto: proof.target,
+        };
+      }),
       branches: deletedBranches,
     });
   }
@@ -1036,6 +1151,509 @@ export async function teardownTaskRepo(
     workspace,
     repos: tornDown,
     artifacts,
+  };
+}
+
+// ─── prune_task_workspaces ──────────────────────────────────────────────
+
+export interface PruneTaskWorkspacesParams {
+  /** Execute teardowns when true; dry-run inspection only when false/omitted. */
+  apply?: boolean;
+  /** Run `git fetch --prune --all` once per unique source repository before evaluating. */
+  fetch?: boolean;
+  /** Also prune clean, unowned workspaces whose branches have a `[gone]` upstream. */
+  include_gone?: boolean;
+  /** Optional repository path scope: only workspaces containing a worktree of this repo. */
+  path?: string;
+}
+
+interface PruneWorktreeSummary {
+  name: string;
+  path: string;
+  branch: string;
+  headSha: string;
+  upstream: string | null;
+  mergedBy?: MergeMethod | "upstream_gone";
+  mergedInto?: string | null;
+}
+
+interface PruneCandidate {
+  key: string;
+  identity: string;
+  workspace: string;
+  category: "merged" | "upstream_gone";
+  worktrees: PruneWorktreeSummary[];
+  artifacts: string[];
+}
+
+interface PruneKept {
+  key: string;
+  identity: string;
+  workspace: string;
+  reason:
+    | "current_cwd"
+    | "layout_rejected"
+    | "empty_workspace"
+    | "dirty"
+    | "owner_active"
+    | "branch_in_use"
+    | "unmerged"
+    | "worktree_registry_unreadable";
+  details?: unknown;
+}
+
+const PRUNE_SCAN_CONCURRENCY = 12;
+const PRUNE_FETCH_CONCURRENCY = 6;
+
+export async function pruneTaskWorkspaces(
+  params: PruneTaskWorkspacesParams,
+  ctxCwd: string,
+  opts: { taskRoot: string },
+) {
+  const apply = params.apply === true;
+  const doFetch = params.fetch === true;
+  const includeGone = params.include_gone === true;
+  const taskRoot = realpath(opts.taskRoot);
+  const cwd = realpath(ctxCwd);
+
+  let scopeCommonDir: string | null = null;
+  if (params.path !== undefined && params.path !== "") {
+    const abs = realpath(expandPath(params.path, cwd));
+    const root = findGitRoot(abs);
+    if (!root) {
+      return {
+        status: "error",
+        message: `Path ${JSON.stringify(params.path)} is not inside a Git repository`,
+      };
+    }
+    scopeCommonDir = await getRepoCommonDir(root);
+    if (!scopeCommonDir) {
+      return {
+        status: "error",
+        message: `Cannot resolve common Git directory for ${JSON.stringify(params.path)}`,
+      };
+    }
+  }
+
+  let dirEntries;
+  try {
+    dirEntries = await readdir(taskRoot, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return {
+        status: apply ? "pruned" : "dry_run",
+        apply,
+        fetch: doFetch,
+        include_gone: includeGone,
+        summary: {
+          scanned: 0,
+          eligible: 0,
+          merged: 0,
+          upstream_gone: 0,
+          kept: 0,
+          removed: 0,
+          failed: 0,
+        },
+        merged: [],
+        upstream_gone: [],
+        kept: [],
+        removed: [],
+        failed: [],
+        fetch_errors: [],
+      };
+    }
+    return {
+      status: "error",
+      message: `Cannot read task root ${taskRoot}: ${(error as Error).message}`,
+    };
+  }
+
+  const workspaceEntries = dirEntries.filter(
+    (entry) => entry.name !== OWNER_DIR_NAME && isDirentDirectory(taskRoot, entry),
+  );
+
+  // Read .owners directory once so unowned worktrees skip per-worktree fs reads;
+  // non-ENOENT errors stay fail-closed via describeOwner.
+  const ownersDir = join(taskRoot, OWNER_DIR_NAME);
+  const existingOwnerPathsPromise = readdir(ownersDir).then(
+    (files): ReadonlySet<string> | null =>
+      new Set(files.filter((f) => f.endsWith(".json")).map((f) => join(ownersDir, f))),
+    (err): ReadonlySet<string> | null =>
+      (err as NodeJS.ErrnoException)?.code === "ENOENT" ? new Set<string>() : null,
+  );
+
+  type InspectedWorkspace =
+    | { kind: "skip" }
+    | { kind: "kept"; item: PruneKept }
+    | {
+        kind: "candidate";
+        key: string;
+        identity: string;
+        workspace: string;
+        groups: Map<string, TeardownRepoGroup>;
+        allWorktrees: TeardownWorktreeFact[];
+        artifacts: string[];
+      };
+
+  const workspaceMayMatchScope = (workspace: string, targetCommonDir: string): boolean => {
+    let children;
+    try {
+      children = readdirSync(workspace, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+    for (const child of children) {
+      if (!isDirentDirectory(workspace, child)) continue;
+      const childPath = join(workspace, child.name);
+      let gitContent = "";
+      try {
+        gitContent = readFileSync(join(childPath, ".git"), "utf-8");
+      } catch {
+        continue;
+      }
+      if (!gitContent.startsWith("gitdir:")) continue;
+      const ptr = resolveCommonDirFromPointer(childPath, gitContent);
+      // Keep fallback pointers so collectTeardownFacts can resolve them via git;
+      // skip definitively inaccessible pointers (EPERM/ENOENT on unrelated repos).
+      if (ptr.status === "fallback" || (ptr.status === "ok" && ptr.commonDir === targetCommonDir)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const inspected = await mapConcurrent(
+    workspaceEntries,
+    PRUNE_SCAN_CONCURRENCY,
+    async (entry): Promise<InspectedWorkspace> => {
+      const key = entry.name;
+      const identity = decodeTaskWorkspaceName(key);
+      const workspace = realpath(join(taskRoot, key));
+      if (dirname(workspace) !== taskRoot || workspace === taskRoot) {
+        return { kind: "skip" };
+      }
+      if (scopeCommonDir && !workspaceMayMatchScope(workspace, scopeCommonDir)) {
+        return { kind: "skip" };
+      }
+      if (cwd === workspace || cwd.startsWith(workspace + "/")) {
+        return {
+          kind: "kept",
+          item: { key, identity, workspace, reason: "current_cwd" },
+        };
+      }
+      const inventory = await collectTeardownFacts(workspace);
+      if (!inventory.ok) {
+        if (scopeCommonDir) return { kind: "skip" };
+        return {
+          kind: "kept",
+          item: {
+            key,
+            identity,
+            workspace,
+            reason: "layout_rejected",
+            details: inventory.refusal,
+          },
+        };
+      }
+      const allWorktrees = [...inventory.groups.values()].flatMap((g) => g.worktrees);
+      if (allWorktrees.length === 0) {
+        if (scopeCommonDir) return { kind: "skip" };
+        return {
+          kind: "kept",
+          item: { key, identity, workspace, reason: "empty_workspace" },
+        };
+      }
+      if (scopeCommonDir && !allWorktrees.some((w) => w.commonDir === scopeCommonDir)) {
+        return { kind: "skip" };
+      }
+      return {
+        kind: "candidate",
+        key,
+        identity,
+        workspace,
+        groups: inventory.groups,
+        allWorktrees,
+        artifacts: inventory.artifacts,
+      };
+    },
+  );
+
+  const existingOwnerPaths = await existingOwnerPathsPromise;
+  const candidateList = inspected.filter(
+    (x): x is Extract<InspectedWorkspace, { kind: "candidate" }> => x.kind === "candidate",
+  );
+
+  // Unique source repositories referenced by in-scope candidate workspaces.
+  const uniqueCommonDirs = [...new Set(candidateList.flatMap((c) => [...c.groups.keys()]))];
+
+  // Optional fetch: once per unique source repository, never failing the whole prune.
+  const fetchErrors: { repo: string; error: string }[] = [];
+  if (doFetch && uniqueCommonDirs.length > 0) {
+    await mapConcurrent(uniqueCommonDirs, PRUNE_FETCH_CONCURRENCY, async (commonDir) => {
+      const remotesRes = await git(commonDir, "--no-optional-locks", "remote");
+      if (!remotesRes.ok || !remotesRes.stdout.trim()) return;
+      const fetched = await git(commonDir, "fetch", "--prune", "--all");
+      if (!fetched.ok) {
+        fetchErrors.push({ repo: commonDir, error: fetched.stderr || "fetch failed" });
+      }
+    });
+  }
+
+  // Per-repo merge context & worktree registry caches (fetched once per unique repo).
+  const mergeCtxByRepo = new Map<string, RepoMergeContext>();
+  const worktreeListByRepo = new Map<string, Awaited<ReturnType<typeof getWorktreeList>>>();
+  await mapConcurrent(uniqueCommonDirs, PRUNE_SCAN_CONCURRENCY, async (commonDir) => {
+    const [mergeCtx, wtList] = await Promise.all([
+      resolveRepoMergeContext(commonDir),
+      getWorktreeList(commonDir),
+    ]);
+    mergeCtxByRepo.set(commonDir, mergeCtx);
+    worktreeListByRepo.set(commonDir, wtList);
+  });
+
+  const patchIdCache = createPatchIdCache();
+  // Precompute common ancestor floors per `(commonDir, targetSha)` so shared
+  // patch-id scans only walk commits after the oldest candidate branch point.
+  const shasByRepo = new Map<string, string[]>();
+  for (const c of candidateList) {
+    for (const w of c.allWorktrees) {
+      if (!w.headSha) continue;
+      const list = shasByRepo.get(w.commonDir);
+      if (list) list.push(w.headSha);
+      else shasByRepo.set(w.commonDir, [w.headSha]);
+    }
+  }
+  const floorTasks: { commonDir: string; targetSha: string; branchShas: string[] }[] = [];
+  for (const [commonDir, mergeCtx] of mergeCtxByRepo) {
+    const branchShas = shasByRepo.get(commonDir);
+    if (!branchShas || branchShas.length === 0) continue;
+    const seen = new Set<string>();
+    for (const t of mergeCtx.pruneTargets) {
+      if (seen.has(t.sha)) continue;
+      seen.add(t.sha);
+      floorTasks.push({ commonDir, targetSha: t.sha, branchShas });
+    }
+  }
+  await mapConcurrent(floorTasks, PRUNE_SCAN_CONCURRENCY, async ({ commonDir, targetSha, branchShas }) => {
+    const floor = await computePatchScanFloor(commonDir, targetSha, branchShas);
+    if (floor) patchIdCache.floors.set(`${commonDir}\0${targetSha}`, floor);
+  });
+
+  // Evaluate each workspace in directory order.
+  type Evaluated =
+    | { kind: "skip" }
+    | { kind: "kept"; item: PruneKept }
+    | { kind: "candidate"; item: PruneCandidate };
+
+  const evaluated = await mapConcurrent(
+    inspected,
+    PRUNE_SCAN_CONCURRENCY,
+    async (entry): Promise<Evaluated> => {
+      if (entry.kind !== "candidate") return entry;
+      const { key, identity, workspace, groups, allWorktrees, artifacts } = entry;
+
+      // 1. Dirty guard.
+      const dirty = allWorktrees.filter(
+        (w) => w.dirty.staged.length > 0 || w.dirty.unstaged.length > 0,
+      );
+      if (dirty.length > 0) {
+        return {
+          kind: "kept",
+          item: {
+            key,
+            identity,
+            workspace,
+            reason: "dirty",
+            details: dirty.map((w) => ({
+              name: w.name,
+              branch: w.branch,
+              staged: w.dirty.staged,
+              unstaged: w.dirty.unstaged,
+            })),
+          },
+        };
+      }
+
+      // 2. Ownership guard.
+      const owned: { name: string; path: string; owner: OwnerView }[] = [];
+      for (const w of allWorktrees) {
+        const wsReal = realpath(w.path);
+        const recPath = ownerRecordPath(taskRoot, wsReal);
+        if (existingOwnerPaths !== null && !existingOwnerPaths.has(recPath)) continue;
+        const owner = describeOwner(taskRoot, wsReal);
+        if (owner.state === "owned" || owner.state === "unknown" || owner.state === "foreign_host") {
+          owned.push({ name: w.name, path: w.path, owner });
+        }
+      }
+      if (owned.length > 0) {
+        return {
+          kind: "kept",
+          item: { key, identity, workspace, reason: "owner_active", details: owned },
+        };
+      }
+
+      // 3. branch_in_use guard.
+      const inUse: { branch: string; worktree: string }[] = [];
+      for (const group of groups.values()) {
+        const list = worktreeListByRepo.get(group.commonDir) ?? [];
+        if (list.length === 0) {
+          return {
+            kind: "kept",
+            item: {
+              key,
+              identity,
+              workspace,
+              reason: "worktree_registry_unreadable",
+              details: { repo: group.commonDir },
+            },
+          };
+        }
+        const ourPaths = new Set(group.worktrees.map((w) => realpath(w.path)));
+        for (const reg of list) {
+          if (!reg.branch) continue;
+          if (ourPaths.has(realpath(reg.path))) continue;
+          if (group.worktrees.some((w) => w.branch === reg.branch)) {
+            inUse.push({ branch: reg.branch, worktree: reg.path });
+          }
+        }
+      }
+      if (inUse.length > 0) {
+        return {
+          kind: "kept",
+          item: { key, identity, workspace, reason: "branch_in_use", details: inUse },
+        };
+      }
+
+      // 4. Pure-Git merge / upstream-gone classification across ALL worktrees of the workspace.
+      const wtSummaries: PruneWorktreeSummary[] = [];
+      const unmerged: { repo: string; branch: string; upstream: string | null; target: string | null }[] = [];
+      let hasGone = false;
+
+      for (const group of groups.values()) {
+        const mergeCtx = mergeCtxByRepo.get(group.commonDir)!;
+        for (const w of group.worktrees) {
+          const check = await checkBranchMerged(group.commonDir, w.branch, w.headSha, mergeCtx, {
+            mode: "prune",
+            upstream: w.upstream,
+            patchIdCache,
+          });
+          if (check.merged) {
+            wtSummaries.push({
+              name: w.name,
+              path: w.path,
+              branch: w.branch,
+              headSha: w.headSha,
+              upstream: w.upstream,
+              mergedBy: check.method,
+              mergedInto: check.target,
+            });
+          } else if (check.upstreamGone) {
+            hasGone = true;
+            wtSummaries.push({
+              name: w.name,
+              path: w.path,
+              branch: w.branch,
+              headSha: w.headSha,
+              upstream: w.upstream,
+              mergedBy: "upstream_gone",
+              mergedInto: w.upstream,
+            });
+          } else {
+            unmerged.push({
+              repo: group.commonDir,
+              branch: w.branch,
+              upstream: w.upstream,
+              target: check.target,
+            });
+          }
+        }
+      }
+
+      if (unmerged.length > 0) {
+        return {
+          kind: "kept",
+          item: { key, identity, workspace, reason: "unmerged", details: unmerged },
+        };
+      }
+
+      return {
+        kind: "candidate",
+        item: {
+          key,
+          identity,
+          workspace,
+          category: hasGone ? "upstream_gone" : "merged",
+          worktrees: wtSummaries,
+          artifacts,
+        },
+      };
+    },
+  );
+
+  const merged: PruneCandidate[] = [];
+  const upstreamGone: PruneCandidate[] = [];
+  const kept: PruneKept[] = [];
+  for (const item of evaluated) {
+    if (item.kind === "skip") continue;
+    if (item.kind === "kept") kept.push(item.item);
+    else if (item.item.category === "merged") merged.push(item.item);
+    else upstreamGone.push(item.item);
+  }
+
+  const eligible = includeGone ? [...merged, ...upstreamGone] : [...merged];
+  const removed: { key: string; identity: string; workspace: string; category: "merged" | "upstream_gone"; repos: unknown }[] = [];
+  const failed: { key: string; identity: string; workspace: string; category: "merged" | "upstream_gone"; result: Record<string, unknown> }[] = [];
+
+  if (apply) {
+    // Execute teardowns sequentially so deletions sharing a commonDir never race on packed-refs/index locks.
+    for (const candidate of eligible) {
+      const res = await teardownTaskRepo({ task: candidate.identity }, cwd, {
+        taskRoot,
+        allowUpstreamGone: candidate.category === "upstream_gone",
+        exactWorkspace: candidate.workspace,
+        patchIdCache,
+      });
+      if (res.status === "torn_down") {
+        removed.push({
+          key: candidate.key,
+          identity: candidate.identity,
+          workspace: candidate.workspace,
+          category: candidate.category,
+          repos: (res as { repos: unknown }).repos,
+        });
+      } else {
+        failed.push({
+          key: candidate.key,
+          identity: candidate.identity,
+          workspace: candidate.workspace,
+          category: candidate.category,
+          result: res,
+        });
+      }
+    }
+  }
+
+  const scanned = merged.length + upstreamGone.length + kept.length;
+  return {
+    status: apply ? "pruned" : "dry_run",
+    apply,
+    fetch: doFetch,
+    include_gone: includeGone,
+    summary: {
+      scanned,
+      eligible: eligible.length,
+      merged: merged.length,
+      upstream_gone: upstreamGone.length,
+      kept: kept.length,
+      removed: removed.length,
+      failed: failed.length,
+    },
+    merged,
+    upstream_gone: upstreamGone,
+    kept,
+    removed,
+    failed,
+    fetch_errors: fetchErrors,
   };
 }
 

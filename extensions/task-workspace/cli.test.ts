@@ -383,4 +383,44 @@ describe("SessionStart arms the git shim through CLAUDE_ENV_FILE", () => {
     expect(r.json?.status).toBe("created");
     expect(existsSync(r.json?.worktree as string)).toBe(true);
   });
+
+  test("prune accepts CLI flags and JSON params and rejects invalid flag combinations", () => {
+    const { source, taskRoot } = makeRepo(fresh("prune-cli"));
+    const ensured = cli(
+      ["ensure", JSON.stringify({ branch: "feat/cli_prune", source_path: source, base_ref: "main" })],
+      { cwd: source, taskRoot },
+    );
+    expect(ensured.json?.status).toBe("created");
+    const wt = ensured.json?.worktree as string;
+    writeFileSync(join(wt, "p.txt"), "p\n");
+    sh(wt, "git", "add", "p.txt");
+    sh(wt, "git", "commit", "-qm", "p");
+    sh(source, "git", "checkout", "-q", "main");
+    sh(source, "git", "merge", "--squash", "-q", "feat/cli_prune");
+    sh(source, "git", "commit", "-qm", "squash p");
+
+    const dry = cli(["prune", "--dry-run", "--path", source], { cwd: source, taskRoot });
+    expect(dry.code).toBe(0);
+    expect(dry.json?.status).toBe("dry_run");
+    expect((dry.json?.merged as { identity: string }[]).map((x) => x.identity)).toEqual(["feat/cli_prune"]);
+    expect(existsSync(wt)).toBe(true);
+
+    const conflict = cli(["prune", "--dry-run", "--apply"], { cwd: source, taskRoot });
+    expect(conflict.code).toBe(2);
+    expect(conflict.json?.status).toBe("usage_error");
+
+    const unknown = cli(["prune", "--nope"], { cwd: source, taskRoot });
+    expect(unknown.code).toBe(2);
+    expect(unknown.json?.status).toBe("usage_error");
+
+    const badJson = cli(["prune", JSON.stringify({ apply: "yes" })], { cwd: source, taskRoot });
+    expect(badJson.code).toBe(2);
+    expect(badJson.json?.status).toBe("usage_error");
+
+    const applied = cli(["prune", "--apply", `--path=${source}`], { cwd: source, taskRoot });
+    expect(applied.code).toBe(0);
+    expect(applied.json?.status).toBe("pruned");
+    expect((applied.json?.removed as { identity: string }[]).map((x) => x.identity)).toEqual(["feat/cli_prune"]);
+    expect(existsSync(wt)).toBe(false);
+  });
 });
