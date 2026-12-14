@@ -198,3 +198,18 @@ test('review-loop is bounded and missing review is not approval', () => {
   assert.match(loop, /timeout, failed run, missing response, or exhausted budget is not approval/i);
   assert.match(loop, /delta-only review cannot become plain `PASS`/i);
 });
+
+test('full send authorizes guarded post-merge teardown of only the task workspace; full stop forbids it', () => {
+  const skill = text('skills/full-send/SKILL.md');
+  const send = section(skill, 'Full send');
+  assert.match(send, /After `MERGED` is confirmed at the accepted head.*merged target base ref is fetched locally/i);
+  assert.match(send, /tear down only this task's managed workspace through the guarded task-workspace teardown/i);
+  assert.match(send, /never bulk `prune`, never other tasks' workspaces, and never manual `rm -rf`/i);
+  assert.match(send, /If teardown refuses.*leave the workspace intact and report the refusal/i);
+  const stop = section(skill, 'Full stop');
+  assert.match(stop, /do not tear down or delete the task workspace in full stop/i);
+  const wsRef = text('skills/git-task/references/task-workspace.md');
+  assert.match(wsRef, /## teardown_task_repo/);
+  assert.match(wsRef, /squash merges \(`squash`\)/i);
+  assert.match(wsRef, /Never bypass a refusal with raw `rm -rf`/i);
+});
