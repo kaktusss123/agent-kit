@@ -276,4 +276,90 @@ describe("pruneTaskWorkspaces", () => {
     expect(keptMulti).toHaveLength(1);
     expect(keptMulti[0]).toMatchObject({ identity: "feat/multi-half", reason: "unmerged" });
   });
+
+  test("protects protected branches, local-only feature HEADs, tag-shadowed gone upstreams, branch_in_use, and in-scope layout_rejected", async () => {
+    const taskRoot = tempDir("prune-hardening-tasks");
+    const base = tempDir("prune-local-only");
+    const localRepo = join(base, "local-repo");
+    mkdirSync(localRepo, { recursive: true });
+    sh(localRepo, "git", "init", "-q", "-b", "main");
+    sh(localRepo, "git", "config", "user.email", "test@example.invalid");
+    sh(localRepo, "git", "config", "user.name", "Test");
+    writeFileSync(join(localRepo, "README.md"), "init\n");
+    sh(localRepo, "git", "add", "-A");
+    sh(localRepo, "git", "commit", "-qm", "init");
+
+    // 1. Local-only repo: primary HEAD on unrelated feature branch `feat/other` must NOT mark `feat/child` merged.
+    const childEnsured = await ensureTaskRepo(
+      { branch: "feat/child", source_path: localRepo, base_ref: "main" },
+      localRepo,
+      { taskRoot },
+    );
+    const childWt = (childEnsured as { worktree: string }).worktree;
+    writeFileSync(join(childWt, "child.txt"), "c\n");
+    sh(childWt, "git", "add", "child.txt");
+    sh(childWt, "git", "commit", "-qm", "child work");
+    sh(localRepo, "git", "checkout", "-q", "-b", "feat/other", "feat/child");
+
+    // 2. Branch tracking a deleted local branch `base-local` shadowed by tag `refs/tags/base-local` -> upstream_gone.
+    sh(localRepo, "git", "branch", "base-local", "main");
+    const tagShadowEnsured = await ensureTaskRepo(
+      { branch: "feat/tag-shadow", source_path: localRepo, base_ref: "base-local" },
+      localRepo,
+      { taskRoot },
+    );
+    const tagShadowWt = (tagShadowEnsured as { worktree: string }).worktree;
+    writeFileSync(join(tagShadowWt, "ts.txt"), "ts\n");
+    sh(tagShadowWt, "git", "add", "ts.txt");
+    sh(tagShadowWt, "git", "commit", "-qm", "ts");
+    sh(tagShadowWt, "git", "branch", "--set-upstream-to=base-local");
+    sh(localRepo, "git", "tag", "base-local", "main");
+    sh(localRepo, "git", "branch", "-D", "base-local");
+
+    // 3. Worktree checked out on protected branch `main` (primary is on `feat/other`) -> protected_branch.
+    const protEnsured = await ensureTaskRepo(
+      { branch: "feat/holds-main", source_path: localRepo, base_ref: "main" },
+      localRepo,
+      { taskRoot },
+    );
+    const protWt = (protEnsured as { worktree: string }).worktree;
+    sh(protWt, "git", "checkout", "-q", "main");
+
+    // 4. Definite in-scope workspace with unexpected sibling directory -> kept as layout_rejected even with --path!
+    const badLayoutEnsured = await ensureTaskRepo(
+      { branch: "feat/bad-layout", source_path: localRepo, base_ref: "main" },
+      localRepo,
+      { taskRoot },
+    );
+    expect(badLayoutEnsured.status).toBe("created");
+    mkdirSync(join(taskWorkspacePath("feat/bad-layout", taskRoot), "extra-unmanaged-dir"), { recursive: true });
+
+    // 5. Merged branch also checked out in an external worktree -> kept as branch_in_use.
+    const inUseEnsured = await ensureTaskRepo(
+      { branch: "feat/in-use", source_path: localRepo, base_ref: "main" },
+      localRepo,
+      { taskRoot },
+    );
+    expect(inUseEnsured.status).toBe("created");
+    const externalWt = join(base, "external-wt");
+    sh(localRepo, "git", "worktree", "add", "-q", "--force", externalWt, "feat/in-use");
+
+    const res = await pruneTaskWorkspaces({ apply: true, include_gone: false, path: localRepo }, localRepo, {
+      taskRoot,
+    });
+    expect(res.removed).toEqual([]);
+    expect((res.upstream_gone as { identity: string }[]).map((x) => x.identity)).toEqual(["feat/tag-shadow"]);
+
+    const keptById = new Map(
+      (res.kept as { identity: string; reason: string }[]).map((k) => [k.identity, k.reason]),
+    );
+    expect(keptById.get("feat/child")).toBe("unmerged");
+    expect(keptById.get("feat/holds-main")).toBe("protected_branch");
+    expect(keptById.get("feat/bad-layout")).toBe("layout_rejected");
+    expect(keptById.get("feat/in-use")).toBe("branch_in_use");
+
+    // Protected branch `main` and all kept workspaces remain untouched.
+    expect(existsSync(protWt)).toBe(true);
+    expect(sh(localRepo, "git", "branch", "--list", "main")).not.toBe("");
+  });
 });

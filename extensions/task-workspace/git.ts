@@ -1066,13 +1066,18 @@ export function managedWorktreeHint(root: string, taskRoot: string): string | nu
 
 // ─── Pure-Git merge & integration target inspection ─────────────────────
 
-const PROTECTED_INTEGRATION_BRANCHES = new Set(["main", "master", "develop"]);
+export const PROTECTED_BRANCHES = new Set(["main", "master", "develop"]);
 const ZERO_HASH = "0000000000000000000000000000000000000000";
 const MAX_SQUASH_SCAN_COMMITS = 500;
 
-/** Canonical diff config/flags shared by both `git diff` and `git log -p` so
- *  user ~/.gitconfig diff preferences never skew `git patch-id --stable`. */
+/** Canonical diff config/flags shared by `git diff`, `git show -p`, and
+ *  `git log -p` so user ~/.gitconfig preferences (including color.ui=always)
+ *  never skew `git patch-id --stable`. */
 const CANONICAL_DIFF_CONFIG = [
+  "-c",
+  "color.ui=false",
+  "-c",
+  "color.diff=false",
   "-c",
   "diff.noprefix=false",
   "-c",
@@ -1081,6 +1086,7 @@ const CANONICAL_DIFF_CONFIG = [
   "diff.algorithm=myers",
 ];
 const CANONICAL_PATCH_DIFF_ARGS = [
+  "--no-color",
   "--no-ext-diff",
   "--no-textconv",
   "--no-renames",
@@ -1092,6 +1098,8 @@ const CANONICAL_PATCH_DIFF_ARGS = [
 export interface IntegrationTarget {
   name: string;
   sha: string;
+  /** Full Git refname (`refs/remotes/...` or `refs/heads/...`), or null for `HEAD`. */
+  fullRef: string | null;
 }
 
 export interface RepoMergeContext {
@@ -1270,7 +1278,7 @@ export async function resolveRepoMergeContext(commonDir: string): Promise<RepoMe
     const name = shortTargetName(fullRef);
     if (seenNames.has(name)) return;
     seenNames.add(name);
-    baseTargets.push({ name, sha });
+    baseTargets.push({ name, sha, fullRef });
   };
 
   // 1. Remote default symrefs (origin first).
@@ -1293,15 +1301,16 @@ export async function resolveRepoMergeContext(commonDir: string): Promise<RepoMe
 
   const teardownTargets = [...baseTargets];
   if (headSha && !seenNames.has("HEAD")) {
-    teardownTargets.push({ name: "HEAD", sha: headSha });
+    teardownTargets.push({ name: "HEAD", sha: headSha, fullRef: null });
   }
 
   const pruneTargets = [...baseTargets];
   const headIsIntegration =
     headSha !== null &&
-    (remotes.length === 0 || (headBranch !== null && PROTECTED_INTEGRATION_BRANCHES.has(headBranch)));
+    ((remotes.length === 0 && baseTargets.length === 0) ||
+      (headBranch !== null && PROTECTED_BRANCHES.has(headBranch)));
   if (headIsIntegration && !seenNames.has("HEAD")) {
-    pruneTargets.push({ name: "HEAD", sha: headSha! });
+    pruneTargets.push({ name: "HEAD", sha: headSha!, fullRef: null });
   }
 
   return { headSha, headBranch, remotes, refs, teardownTargets, pruneTargets };
@@ -1322,9 +1331,11 @@ async function resolveUpstreamSha(
     if (direct) return { exists: true, sha: direct };
   }
   // Local non-protected upstreams (e.g. a branch tracking another local branch)
-  // are not in the preloaded `refs/heads/{main,master,develop}` set; verify directly.
+  // are not in the preloaded `refs/heads/{main,master,develop}` set; verify
+  // under `refs/heads/` explicitly so a same-named tag cannot mask a deleted branch.
   if (!ctx.remotes.some((r) => upstream.startsWith(`${r}/`))) {
-    const check = await git(commonDir, "--no-optional-locks", "rev-parse", "--verify", "--quiet", `${upstream}^{commit}`);
+    const refSpec = upstream.startsWith("refs/") ? `${upstream}^{commit}` : `refs/heads/${upstream}^{commit}`;
+    const check = await git(commonDir, "--no-optional-locks", "rev-parse", "--verify", "--quiet", refSpec);
     if (check.ok && check.stdout) return { exists: true, sha: check.stdout };
   }
   return { exists: false, sha: null };
@@ -1517,9 +1528,12 @@ export async function checkBranchMerged(
   }
 
   // Deduplicate integration targets by SHA, preserving highest-priority name.
+  // Never match a branch against its own local ref (`refs/heads/<branch>` or HEAD on itself).
+  const selfHeadRef = `refs/heads/${branch}`;
   const uniqueTargets: IntegrationTarget[] = [];
   const seenShas = new Set<string>();
   for (const t of rawTargets) {
+    if (t.fullRef === selfHeadRef) continue;
     if (t.name === "HEAD" && ctx.headBranch === branch) continue;
     if (seenShas.has(t.sha)) continue;
     seenShas.add(t.sha);
@@ -1654,6 +1668,7 @@ export async function checkBranchMerged(
               ...CANONICAL_DIFF_CONFIG,
               "log",
               "--no-merges",
+              "--format=commit %H",
               "-p",
               ...CANONICAL_PATCH_DIFF_ARGS,
               `${mergeBase}..${branchSha}`,
@@ -1673,18 +1688,18 @@ export async function checkBranchMerged(
             for (const [pid, shas] of perCommitPids) {
               emittedCount += shas.length;
               const matched = targetShasByPid.get(pid);
-              if (!matched) {
+              if (!matched || matched.length < shas.length) {
                 allMatched = false;
                 break;
               }
-              let postBase = false;
+              let postBaseCount = 0;
               for (const candidateSha of matched) {
                 if (await isPostBaseCommit(candidateSha, mergeBase)) {
-                  postBase = true;
-                  break;
+                  postBaseCount++;
+                  if (postBaseCount >= shas.length) break;
                 }
               }
-              if (!postBase) {
+              if (postBaseCount < shas.length) {
                 allMatched = false;
                 break;
               }

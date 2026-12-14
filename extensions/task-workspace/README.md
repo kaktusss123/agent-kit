@@ -52,9 +52,12 @@ not mislabeled as a missing workspace.
   rebased/cherry-picked linear branches via read-only `git patch-id --stable`).
 - **`agent-kit task prune`** — explicit CLI sweep over managed task workspaces
   using pure local Git facts (`--dry-run` default, `--apply` removes proven
-  merged clean/unowned workspaces, `--fetch` runs `git fetch --prune --all` per
-  source repo first, `--include-gone` includes clean/unowned `[gone]` upstreams,
-  `--path <dir>` scopes to one repository; JSON params also accepted).
+  merged clean/unowned workspaces, `--fetch` runs `git fetch --prune --no-prune-tags --all`
+  per source repo first, `--include-gone` includes clean/unowned `[gone]`
+  upstreams, `--path <dir>` scopes to one repository; JSON params also accepted).
+  Note: clean, unowned 0-commit workspaces (for example a `/spec`-only workspace
+  before its first commit) are ancestors of their base target and appear in
+  `merged` with their `artifacts` listed; inspect `--dry-run` before `--apply`.
 - **`checkpoint_commit`** — stage exact paths and commit within a repository.
   Blocks primary-checkout commits unless `allow_primary=true`, rejects
   secret-like paths, verifies paths inside the repo, enforces exact staging,

@@ -37,6 +37,7 @@ import {
   parseLaneName,
   parseWorktreePaths,
   percentTaskWorkspacePath,
+  PROTECTED_BRANCHES,
   realpath,
   resolveCommonDirFromPointer,
   resolveRepoMergeContext,
@@ -71,7 +72,7 @@ const DEFERRED_PASS_RESULTS: Record<string, true> = {
 /** Default development branches can never be task branches (canonical or
  *  lane): task work must land on its own reviewable branch. Exact names
  *  only — "release/main" or "develop-2" stay ordinary task branches. */
-const PROTECTED_TASK_BRANCHES = new Set(["main", "master", "develop"]);
+const PROTECTED_TASK_BRANCHES = PROTECTED_BRANCHES;
 
 /** Worktree dependency provisioning (F013: a fresh managed worktree of a
  *  manifest-free extension repo must be test-capable with no manual steps).
@@ -895,6 +896,10 @@ export async function teardownTaskRepo(
     allowUpstreamGone?: boolean;
     /** Internal option used by `pruneTaskWorkspaces` to bind teardown to the exact inspected workspace directory. */
     exactWorkspace?: string;
+    /** Internal option used by `pruneTaskWorkspaces` to preserve `prune`'s stricter merge policy during `--apply`. */
+    mergeMode?: "teardown" | "prune";
+    /** Internal option used by `pruneTaskWorkspaces` to fail closed if worktrees, branches, or HEAD commits moved since inspection. */
+    expectedWorktrees?: ReadonlyMap<string, { branch: string; headSha: string }>;
     /** Internal immutable target-SHA patch-id cache reused across sequential `prune --apply` teardowns. */
     patchIdCache?: PatchIdCache;
   },
@@ -926,6 +931,45 @@ export async function teardownTaskRepo(
   if (!inventory.ok) return inventory.refusal;
   const { groups, artifacts } = inventory;
   const allWorktrees = [...groups.values()].flatMap((g) => g.worktrees);
+
+  // 1b. Protected-branch guard (symmetric with ensure_task_repo): never delete
+  // a default development branch (`main`/`master`/`develop`) checked out inside
+  // a task workspace.
+  const protectedWorktrees = allWorktrees.filter((w) => PROTECTED_TASK_BRANCHES.has(w.branch));
+  if (protectedWorktrees.length > 0) {
+    return {
+      status: "protected_branch",
+      task: params.task,
+      workspace,
+      branches: protectedWorktrees.map((w) => ({
+        name: w.name,
+        path: w.path,
+        branch: w.branch,
+      })),
+      reason:
+        `Refusing teardown: a worktree is checked out on a protected development branch (${[...PROTECTED_TASK_BRANCHES].join(", ")}). Switch or remove it manually; nothing was removed.`,
+    };
+  }
+
+  // 1c. Snapshot consistency guard (used by `prune --apply`): fail closed if
+  // worktrees were added/removed or any branch/HEAD moved after scan.
+  if (opts.expectedWorktrees) {
+    const drifted =
+      allWorktrees.length !== opts.expectedWorktrees.size ||
+      allWorktrees.some((w) => {
+        const expected = opts.expectedWorktrees!.get(realpath(w.path));
+        return !expected || expected.branch !== w.branch || expected.headSha !== w.headSha;
+      });
+    if (drifted) {
+      return {
+        status: "workspace_changed",
+        task: params.task,
+        workspace,
+        reason:
+          "Refusing teardown: workspace worktrees, branches, or HEAD commits changed since inspection; rerun prune to inspect the current state.",
+      };
+    }
+  }
 
   // 2. Dirty guard: no worktree with uncommitted changes is ever removed.
   const dirty = allWorktrees.filter(
@@ -1011,11 +1055,12 @@ export async function teardownTaskRepo(
     string,
     { method: MergeMethod | "upstream_gone"; target: string | null; needsForceDelete: boolean }
   >();
+  const checkMode = opts.mergeMode ?? "teardown";
   for (const group of groups.values()) {
     const mergeCtx = await resolveRepoMergeContext(group.commonDir);
     for (const w of group.worktrees) {
       const res = await checkBranchMerged(group.commonDir, w.branch, w.headSha, mergeCtx, {
-        mode: "teardown",
+        mode: checkMode,
         upstream: w.upstream,
         patchIdCache: opts.patchIdCache,
       });
@@ -1194,6 +1239,7 @@ interface PruneKept {
     | "current_cwd"
     | "layout_rejected"
     | "empty_workspace"
+    | "protected_branch"
     | "dirty"
     | "owner_active"
     | "branch_in_use"
@@ -1295,13 +1341,14 @@ export async function pruneTaskWorkspaces(
         artifacts: string[];
       };
 
-  const workspaceMayMatchScope = (workspace: string, targetCommonDir: string): boolean => {
+  const workspaceMayMatchScope = (workspace: string, targetCommonDir: string): "match" | "fallback" | "none" => {
     let children;
     try {
       children = readdirSync(workspace, { withFileTypes: true });
     } catch {
-      return false;
+      return "none";
     }
+    let sawFallback = false;
     for (const child of children) {
       if (!isDirentDirectory(workspace, child)) continue;
       const childPath = join(workspace, child.name);
@@ -1313,13 +1360,12 @@ export async function pruneTaskWorkspaces(
       }
       if (!gitContent.startsWith("gitdir:")) continue;
       const ptr = resolveCommonDirFromPointer(childPath, gitContent);
+      if (ptr.status === "ok" && ptr.commonDir === targetCommonDir) return "match";
       // Keep fallback pointers so collectTeardownFacts can resolve them via git;
       // skip definitively inaccessible pointers (EPERM/ENOENT on unrelated repos).
-      if (ptr.status === "fallback" || (ptr.status === "ok" && ptr.commonDir === targetCommonDir)) {
-        return true;
-      }
+      if (ptr.status === "fallback") sawFallback = true;
     }
-    return false;
+    return sawFallback ? "fallback" : "none";
   };
 
   const inspected = await mapConcurrent(
@@ -1332,7 +1378,8 @@ export async function pruneTaskWorkspaces(
       if (dirname(workspace) !== taskRoot || workspace === taskRoot) {
         return { kind: "skip" };
       }
-      if (scopeCommonDir && !workspaceMayMatchScope(workspace, scopeCommonDir)) {
+      const scopeMatch = scopeCommonDir ? workspaceMayMatchScope(workspace, scopeCommonDir) : "match";
+      if (scopeMatch === "none") {
         return { kind: "skip" };
       }
       if (cwd === workspace || cwd.startsWith(workspace + "/")) {
@@ -1343,7 +1390,7 @@ export async function pruneTaskWorkspaces(
       }
       const inventory = await collectTeardownFacts(workspace);
       if (!inventory.ok) {
-        if (scopeCommonDir) return { kind: "skip" };
+        if (scopeCommonDir && scopeMatch !== "match") return { kind: "skip" };
         return {
           kind: "kept",
           item: {
@@ -1365,6 +1412,19 @@ export async function pruneTaskWorkspaces(
       }
       if (scopeCommonDir && !allWorktrees.some((w) => w.commonDir === scopeCommonDir)) {
         return { kind: "skip" };
+      }
+      const protectedWts = allWorktrees.filter((w) => PROTECTED_TASK_BRANCHES.has(w.branch));
+      if (protectedWts.length > 0) {
+        return {
+          kind: "kept",
+          item: {
+            key,
+            identity,
+            workspace,
+            reason: "protected_branch",
+            details: protectedWts.map((w) => ({ name: w.name, path: w.path, branch: w.branch })),
+          },
+        };
       }
       return {
         kind: "candidate",
@@ -1392,7 +1452,7 @@ export async function pruneTaskWorkspaces(
     await mapConcurrent(uniqueCommonDirs, PRUNE_FETCH_CONCURRENCY, async (commonDir) => {
       const remotesRes = await git(commonDir, "--no-optional-locks", "remote");
       if (!remotesRes.ok || !remotesRes.stdout.trim()) return;
-      const fetched = await git(commonDir, "fetch", "--prune", "--all");
+      const fetched = await git(commonDir, "fetch", "--prune", "--no-prune-tags", "--all");
       if (!fetched.ok) {
         fetchErrors.push({ repo: commonDir, error: fetched.stderr || "fetch failed" });
       }
@@ -1607,10 +1667,15 @@ export async function pruneTaskWorkspaces(
   if (apply) {
     // Execute teardowns sequentially so deletions sharing a commonDir never race on packed-refs/index locks.
     for (const candidate of eligible) {
+      const expectedWorktrees = new Map(
+        candidate.worktrees.map((w) => [realpath(w.path), { branch: w.branch, headSha: w.headSha }]),
+      );
       const res = await teardownTaskRepo({ task: candidate.identity }, cwd, {
         taskRoot,
         allowUpstreamGone: candidate.category === "upstream_gone",
         exactWorkspace: candidate.workspace,
+        mergeMode: "prune",
+        expectedWorktrees,
         patchIdCache,
       });
       if (res.status === "torn_down") {
