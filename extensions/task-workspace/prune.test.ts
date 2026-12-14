@@ -42,7 +42,7 @@ function makeRemoteRepo(name: string, dirName = "repo"): { remote: string; sourc
   const remote = join(base, "origin.git");
   const source = join(base, dirName);
   const forge = join(base, "forge");
-  sh(base, "git", "init", "-q", "--bare", remote);
+  sh(base, "git", "init", "-q", "--bare", "-b", "main", remote);
   sh(base, "git", "init", "-q", "-b", "main", source);
   sh(source, "git", "config", "user.email", "test@example.invalid");
   sh(source, "git", "config", "user.name", "Test");

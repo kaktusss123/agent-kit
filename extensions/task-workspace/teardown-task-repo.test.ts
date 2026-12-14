@@ -317,7 +317,7 @@ function makeRemoteRepo(name: string): { remote: string; source: string; clone: 
   const remote = join(base, "origin.git");
   const source = join(base, "src");
   const clone = join(base, "forge");
-  sh(base, "git", "init", "-q", "--bare", remote);
+  sh(base, "git", "init", "-q", "--bare", "-b", "main", remote);
   sh(base, "git", "init", "-q", "-b", "main", source);
   sh(source, "git", "config", "user.email", "test@example.invalid");
   sh(source, "git", "config", "user.name", "Test");
@@ -479,19 +479,26 @@ describe("teardown_task_repo squash and cherry-pick detection", () => {
     const conflictRes = await teardownTaskRepo({ task: "feat/conflict" }, source, { taskRoot });
     expect(conflictRes.status).toBe("branch_unmerged");
 
-    // 4. Multi-commit branch with one cherry-picked commit + one --allow-empty commit must refuse.
+    // 4. Multi-commit branch with two cherry-picked commits + one --allow-empty commit must refuse.
     const halfEmptyEnsured = await ensureTaskRepo(
       { branch: "feat/cherry-plus-empty", source_path: source, base_ref: "main" },
       source,
       { taskRoot },
     );
     const halfEmptyWt = (halfEmptyEnsured as { worktree: string }).worktree;
-    writeFileSync(join(halfEmptyWt, "he.txt"), "he\n");
-    sh(halfEmptyWt, "git", "add", "he.txt");
-    sh(halfEmptyWt, "git", "commit", "-qm", "he real");
-    const heSha = sh(halfEmptyWt, "git", "rev-parse", "HEAD");
+    writeFileSync(join(halfEmptyWt, "he1.txt"), "he1\n");
+    sh(halfEmptyWt, "git", "add", "he1.txt");
+    sh(halfEmptyWt, "git", "commit", "-qm", "he real 1");
+    const he1 = sh(halfEmptyWt, "git", "rev-parse", "HEAD");
+    writeFileSync(join(halfEmptyWt, "he2.txt"), "he2\n");
+    sh(halfEmptyWt, "git", "add", "he2.txt");
+    sh(halfEmptyWt, "git", "commit", "-qm", "he real 2");
+    const he2 = sh(halfEmptyWt, "git", "rev-parse", "HEAD");
     sh(halfEmptyWt, "git", "commit", "-q", "--allow-empty", "-m", "he empty");
-    sh(source, "git", "cherry-pick", heSha);
+    writeFileSync(join(source, "he-diverge.txt"), "diverge\n");
+    sh(source, "git", "add", "he-diverge.txt");
+    sh(source, "git", "commit", "-qm", "diverge main");
+    sh(source, "git", "cherry-pick", he1, he2);
     const halfEmptyRes = await teardownTaskRepo({ task: "feat/cherry-plus-empty" }, source, { taskRoot });
     expect(halfEmptyRes.status).toBe("branch_unmerged");
 
