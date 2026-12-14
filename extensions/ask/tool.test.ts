@@ -256,9 +256,6 @@ const pickNthOption = (label: string, n: number) => (_title: string, options: st
 };
 const pickOther = () => pickKind("other");
 const pickDone = () => pickKind("done");
-const pickSubmit = () => pickKind("submit");
-const pickReviseAll = () => pickKind("revise-all");
-const pickReviseQ = (q: number) => pickKind("revise-q", (i) => i.q === q);
 
 const oneQuestion = [{ id: "db", question: "Which db?", options: [{ label: "pg" }, { label: "sqlite", description: "embedded" }] }];
 
@@ -266,7 +263,6 @@ describe("rpcFallbackAsk wire format (ZAVOD-30 §2.1)", () => {
 	test("question dialog: human title, JSON options, exactly one meta, no chat-removed", async () => {
 		const { ui, calls, left } = scriptedUi([
 			{ expect: { kind: "select", title: "Which db?" }, reply: pickOption("sqlite") },
-			{ expect: { kind: "select", title: "Review your answers" }, reply: pickSubmit() },
 		]);
 		const outcome = await rpcFallbackAsk(ui, oneQuestion, undefined);
 		expect(left()).toHaveLength(0);
@@ -300,7 +296,6 @@ describe("rpcFallbackAsk wire format (ZAVOD-30 §2.1)", () => {
 		};
 		const { ui, calls } = scriptedUi([
 			{ expect: { kind: "select" }, reply: pickOption("Restart") },
-			{ expect: { kind: "select" }, reply: pickSubmit() },
 		]);
 		const outcome = await rpcFallbackAsk(ui, [q], undefined);
 		const items = wireItems(calls[0]!.options!);
@@ -313,26 +308,25 @@ describe("rpcFallbackAsk wire format (ZAVOD-30 §2.1)", () => {
 		}
 	});
 
-	test("review dialog: summary is display-only; revise-q + submit + revise-all are the options", async () => {
+	test("multi-question sequence submits directly without a review dialog", async () => {
 		const qs = [
 			{ id: "a", question: "A?", options: [{ label: "x" }, { label: "y" }] },
 			{ id: "b", question: "B?", options: [{ label: "p" }], multi: true },
 		];
-		const { ui, calls } = scriptedUi([
+		const { ui, calls, left } = scriptedUi([
 			{ expect: { kind: "select", title: "A?" }, reply: pickOption("x") },
 			{ expect: { kind: "select", title: "B?" }, reply: pickDone() },
-			{ expect: { kind: "select", title: "Review your answers" }, reply: pickSubmit() },
 		]);
 		const outcome = await rpcFallbackAsk(ui, qs, undefined);
-		expect(outcome.kind).toBe("answers");
-		const review = calls.find((c) => c.title === "Review your answers")!;
-		const items = wireItems(review.options!);
-		expect(items.map((i) => i.kind)).toEqual(["meta", "revise-q", "revise-q", "submit", "revise-all"]);
-		expect(items.filter((i) => i.kind === "meta")).toHaveLength(1);
-		// the current answers travel in revise-q descs for display only
-		expect(items[1]).toMatchObject({ q: 0, qid: "a" });
-		expect(items[1]!.desc).toContain("x");
-		expect(items[2]).toMatchObject({ q: 1, qid: "b" });
+		expect(left()).toHaveLength(0);
+		expect(calls.map((c) => c.title)).toEqual(["A?", "B?"]);
+		expect(outcome).toEqual({
+			kind: "answers",
+			results: [
+				{ id: "a", question: "A?", options: ["x", "y"], multi: false, selectedOptions: ["x"] },
+				{ id: "b", question: "B?", options: ["p"], multi: true, selectedOptions: [] },
+			],
+		});
 	});
 
 	test("duplicate labels stay unambiguous and map by exact match", async () => {
@@ -349,7 +343,6 @@ describe("rpcFallbackAsk wire format (ZAVOD-30 §2.1)", () => {
 		};
 		const { ui, calls } = scriptedUi([
 			{ expect: { kind: "select" }, reply: pickSecondFoo }, // the SECOND row
-			{ expect: { kind: "select" }, reply: pickSubmit() },
 		]);
 		const outcome = await rpcFallbackAsk(ui, [q], undefined);
 		const emitted = calls[0]!.options!;
@@ -390,7 +383,6 @@ describe("rpcFallbackAsk wire format (ZAVOD-30 §2.1)", () => {
 		};
 		const { ui, calls } = scriptedUi([
 			{ expect: { kind: "select" }, reply: pickOption("a") },
-			{ expect: { kind: "select" }, reply: pickSubmit() },
 		]);
 		const outcome = await rpcFallbackAsk(ui, [q], undefined);
 		const items = wireItems(calls[0]!.options!);
@@ -408,7 +400,7 @@ describe("rpcFallbackAsk wire format (ZAVOD-30 §2.1)", () => {
 });
 
 describe("rpcFallbackAsk invocation identity", () => {
-	test("keeps one opaque identity through toggles, input back, review and revisions", async () => {
+	test("keeps one opaque identity through questions, toggles, and input back", async () => {
 		const questions = [
 			...oneQuestion,
 			{ id: "s", question: "Scopes?", options: [{ label: "api" }, { label: "ui" }], multi: true },
@@ -423,14 +415,6 @@ describe("rpcFallbackAsk invocation identity", () => {
 			{ expect: { kind: "select", title: "Scopes?" }, reply: pickOther() },
 			{ expect: { kind: "input", title: "Scopes?" }, reply: "   " },
 			{ expect: { kind: "select", title: "Scopes?" }, reply: pickDone() },
-			{ expect: { kind: "select", title: "Review your answers" }, reply: pickReviseQ(0) },
-			{ expect: { kind: "select", title: "Which db?" }, reply: pickOther() },
-			{ expect: { kind: "input", title: "Which db?" }, reply: "postgres 17" },
-			{ expect: { kind: "select", title: "Review your answers" }, reply: pickReviseAll() },
-			{ expect: { kind: "select", title: "Which db?" }, reply: pickOption("sqlite") },
-			{ expect: { kind: "select", title: "Scopes?" }, reply: pickOption("api") },
-			{ expect: { kind: "select", title: "Scopes?" }, reply: pickDone() },
-			{ expect: { kind: "select", title: "Review your answers" }, reply: pickSubmit() },
 		]);
 		const signal = new AbortController().signal;
 		const outcome = await rpcFallbackAsk(ui, questions, signal);
@@ -444,7 +428,7 @@ describe("rpcFallbackAsk invocation identity", () => {
 		const invocationId = metas[0]!.invocationId;
 		expect(invocationId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 		expect(metas.map((meta) => meta.qid)).toEqual([
-			"db", "s", "s", "s", "s", "s", "s", "review", "db", "review", "db", "s", "s", "review",
+			"db", "s", "s", "s", "s", "s", "s",
 		]);
 		for (const meta of metas) expect(meta.invocationId).toBe(invocationId);
 		for (const call of calls) {
@@ -463,8 +447,8 @@ describe("rpcFallbackAsk invocation identity", () => {
 		expect(outcome).toEqual({
 			kind: "answers",
 			results: [
-				{ id: "db", question: "Which db?", options: ["pg", "sqlite"], multi: false, selectedOptions: ["sqlite"] },
-				{ id: "s", question: "Scopes?", options: ["api", "ui"], multi: true, selectedOptions: ["ui", "api"] },
+				{ id: "db", question: "Which db?", options: ["pg", "sqlite"], multi: false, selectedOptions: ["pg"] },
+				{ id: "s", question: "Scopes?", options: ["api", "ui"], multi: true, selectedOptions: ["ui"] },
 			],
 		});
 	});
@@ -472,9 +456,7 @@ describe("rpcFallbackAsk invocation identity", () => {
 	test("identical calls with the same question id get distinct identities but unchanged answers", async () => {
 		const { ui, calls, left } = scriptedUi([
 			{ expect: { kind: "select" }, reply: pickOption("pg") },
-			{ expect: { kind: "select" }, reply: pickSubmit() },
 			{ expect: { kind: "select" }, reply: pickOption("pg") },
-			{ expect: { kind: "select" }, reply: pickSubmit() },
 		]);
 		const first = await rpcFallbackAsk(ui, oneQuestion, undefined);
 		const second = await rpcFallbackAsk(ui, oneQuestion, undefined);
@@ -482,14 +464,11 @@ describe("rpcFallbackAsk invocation identity", () => {
 		expect(second).toEqual(first);
 		const metas = calls.map((call) => wireItems(call.options!).find((item) => item.kind === "meta")!);
 		expect(metas[0]!.invocationId).toBeDefined();
-		expect(metas[2]!.invocationId).toBeDefined();
-		expect(metas[0]!.invocationId).not.toBe(metas[2]!.invocationId);
-		expect(metas[1]!.invocationId).toBe(metas[0]!.invocationId);
-		expect(metas[3]!.invocationId).toBe(metas[2]!.invocationId);
+		expect(metas[1]!.invocationId).toBeDefined();
+		expect(metas[0]!.invocationId).not.toBe(metas[1]!.invocationId);
 		// Identity is the only wire difference; controls still map by exact emitted strings.
 		const withoutIdentity = (options: string[]) => wireItems(options).map(({ invocationId, ...item }) => item);
-		expect(withoutIdentity(calls[0]!.options!)).toEqual(withoutIdentity(calls[2]!.options!));
-		expect(withoutIdentity(calls[1]!.options!)).toEqual(withoutIdentity(calls[3]!.options!));
+		expect(withoutIdentity(calls[0]!.options!)).toEqual(withoutIdentity(calls[1]!.options!));
 	});
 
 	test("existing v1 parser accepts meta with or without optional identity", () => {
@@ -505,10 +484,9 @@ describe("rpcFallbackAsk invocation identity", () => {
 });
 
 describe("rpcFallbackAsk behavior", () => {
-	test("single select flows through review and submit", async () => {
+	test("single select submits immediately without review", async () => {
 		const { ui, left } = scriptedUi([
 			{ expect: { kind: "select", title: "Which db?" }, reply: pickOption("sqlite") },
-			{ expect: { kind: "select", title: "Review your answers" }, reply: pickSubmit() },
 		]);
 		const outcome = await rpcFallbackAsk(ui, oneQuestion, undefined);
 		expect(outcome).toEqual({
@@ -524,7 +502,6 @@ describe("rpcFallbackAsk behavior", () => {
 		const { ui } = scriptedUi([
 			{ expect: { kind: "select" }, reply: pickOther() },
 			{ expect: { kind: "input", title: "Which db?" }, reply: "postgres 17" },
-			{ expect: { kind: "select" }, reply: pickSubmit() },
 		]);
 		const outcome = await rpcFallbackAsk(ui, oneQuestion, undefined);
 		expect(outcome.kind).toBe("answers");
@@ -533,11 +510,10 @@ describe("rpcFallbackAsk behavior", () => {
 		}
 	});
 
-	test("free-form chat-style text arrives as customInput (ZAVOD-30 scenario 6)", async () => {
+	test("free-form chat-style text arrives as customInput", async () => {
 		const { ui } = scriptedUi([
 			{ expect: { kind: "select" }, reply: pickOther() },
 			{ expect: { kind: "input" }, reply: "обсудим в чате, созвонимся" },
-			{ expect: { kind: "select" }, reply: pickSubmit() },
 		]);
 		const outcome = await rpcFallbackAsk(ui, oneQuestion, undefined);
 		expect(outcome.kind).toBe("answers");
@@ -547,29 +523,6 @@ describe("rpcFallbackAsk behavior", () => {
 		}
 	});
 
-	test("single: picking an option after free-form replaces it (OMP parity, scenario 5)", async () => {
-		const { ui } = scriptedUi([
-			{ expect: { kind: "select" }, reply: pickOther() },
-			{ expect: { kind: "input" }, reply: "first thought" },
-			{ expect: { kind: "select" }, reply: pickReviseQ(0) },
-			{ expect: { kind: "select" }, reply: pickOption("pg") },
-			{ expect: { kind: "select" }, reply: pickSubmit() },
-		]);
-		const outcome = await rpcFallbackAsk(ui, oneQuestion, undefined);
-		expect(outcome).toEqual({
-			kind: "answers",
-			results: [
-				{
-					id: "db",
-					question: "Which db?",
-					options: ["pg", "sqlite"],
-					multi: false,
-					selectedOptions: ["pg"],
-				},
-			],
-		});
-	});
-
 	test("multi-select re-opens with checkmarks in meta until Done", async () => {
 		const q = { id: "s", question: "Scopes?", options: [{ label: "api" }, { label: "ui" }], multi: true };
 		const { ui, calls } = scriptedUi([
@@ -577,10 +530,9 @@ describe("rpcFallbackAsk behavior", () => {
 			{ expect: { kind: "select" }, reply: pickOption("api") }, // toggle off -> re-open
 			{ expect: { kind: "select" }, reply: pickOption("api") }, // on again
 			{ expect: { kind: "select" }, reply: pickDone() },
-			{ expect: { kind: "select" }, reply: pickSubmit() },
 		]);
 		const outcome = await rpcFallbackAsk(ui, [q], undefined);
-		expect(calls.filter((c) => c.kind === "select")).toHaveLength(5);
+		expect(calls.filter((c) => c.kind === "select")).toHaveLength(4);
 		// the re-opened dialogs carry the current checks in meta.checked
 		const metas = calls.slice(0, 4).map((c) => wireItems(c.options!).find((i) => i.kind === "meta")!);
 		expect(metas[0]!.checked).toBeUndefined();
@@ -599,7 +551,6 @@ describe("rpcFallbackAsk behavior", () => {
 			{ expect: { kind: "select" }, reply: pickOption("api") }, // toggle on -> re-open
 			{ expect: { kind: "select" }, reply: pickOther() },
 			{ expect: { kind: "input" }, reply: "also web" },
-			{ expect: { kind: "select" }, reply: pickSubmit() },
 		]);
 		const outcome = await rpcFallbackAsk(ui, [q], undefined);
 		expect(outcome).toEqual({
@@ -617,33 +568,6 @@ describe("rpcFallbackAsk behavior", () => {
 		});
 	});
 
-	test("multi: toggling after free-form complements it (OMP parity, scenario 5)", async () => {
-		const q = { id: "s", question: "Scopes?", options: [{ label: "api" }, { label: "ui" }], multi: true };
-		const { ui } = scriptedUi([
-			{ expect: { kind: "select" }, reply: pickOption("api") },
-			{ expect: { kind: "select" }, reply: pickOther() },
-			{ expect: { kind: "input" }, reply: "also web" },
-			{ expect: { kind: "select" }, reply: pickReviseQ(0) },
-			{ expect: { kind: "select" }, reply: pickOption("ui") },
-			{ expect: { kind: "select" }, reply: pickDone() },
-			{ expect: { kind: "select" }, reply: pickSubmit() },
-		]);
-		const outcome = await rpcFallbackAsk(ui, [q], undefined);
-		expect(outcome).toEqual({
-			kind: "answers",
-			results: [
-				{
-					id: "s",
-					question: "Scopes?",
-					options: ["api", "ui"],
-					multi: true,
-					selectedOptions: ["api", "ui"],
-					customInput: "also web",
-				},
-			],
-		});
-	});
-
 	test("no chat control is emitted on any dialog", async () => {
 		const qs = [
 			{ id: "a", question: "A?", options: [{ label: "x" }] },
@@ -652,7 +576,6 @@ describe("rpcFallbackAsk behavior", () => {
 		const { ui, calls } = scriptedUi([
 			{ expect: { kind: "select" }, reply: pickOption("x") },
 			{ expect: { kind: "select" }, reply: pickDone() },
-			{ expect: { kind: "select" }, reply: pickSubmit() },
 		]);
 		await rpcFallbackAsk(ui, qs, undefined);
 		for (const call of calls) {
@@ -666,7 +589,7 @@ describe("rpcFallbackAsk behavior", () => {
 		}
 	});
 
-	test("a client returning unknown strings never selects anything and stops after 3 (scenario 9)", async () => {
+	test("a client returning unknown strings never selects anything and stops after 3", async () => {
 		const qs = [
 			{ id: "first", question: "First?", options: [{ label: "a" }] },
 			{ id: "second", question: "Second?", options: [{ label: "b" }] },
@@ -689,28 +612,6 @@ describe("rpcFallbackAsk behavior", () => {
 		});
 	});
 
-	test("unknown strings on review also stop after 3, keeping partial answers", async () => {
-		const { ui } = scriptedUi([
-			{ expect: { kind: "select" }, reply: pickOption("pg") },
-			{ expect: { kind: "select" }, reply: "junk-1" },
-			{ expect: { kind: "select" }, reply: "junk-2" },
-			{ expect: { kind: "select" }, reply: "junk-3" },
-		]);
-		const outcome = await rpcFallbackAsk(ui, oneQuestion, undefined);
-		expect(outcome.kind).toBe("cancelled");
-		if (outcome.kind === "cancelled") {
-			expect(outcome.partialResults).toEqual([
-				{
-					id: "db",
-					question: "Which db?",
-					options: ["pg", "sqlite"],
-					multi: false,
-					selectedOptions: ["pg"],
-				},
-			]);
-		}
-	});
-
 	test("dismissed dialog is a cancellation with partial answers, never a selection", async () => {
 		const { ui } = scriptedUi([{ expect: { kind: "select" }, reply: undefined }]);
 		const outcome = await rpcFallbackAsk(ui, oneQuestion, undefined);
@@ -722,57 +623,11 @@ describe("rpcFallbackAsk behavior", () => {
 		});
 	});
 
-	test("revise-q re-asks only that question and preserves the rest", async () => {
-		const qs = [
-			{ id: "a", question: "A?", options: [{ label: "x" }, { label: "y" }] },
-			{ id: "b", question: "B?", options: [{ label: "p" }, { label: "q" }] },
-		];
-		const { ui, calls, left } = scriptedUi([
-			{ expect: { kind: "select", title: "A?" }, reply: pickOption("x") },
-			{ expect: { kind: "select", title: "B?" }, reply: pickOption("p") },
-			{ expect: { kind: "select", title: "Review your answers" }, reply: pickReviseQ(0) },
-			// only A? is re-asked here: any B? select would be an unexpected call
-			{ expect: { kind: "select", title: "A?" }, reply: pickOption("y") },
-			{ expect: { kind: "select", title: "Review your answers" }, reply: pickSubmit() },
-		]);
-		const outcome = await rpcFallbackAsk(ui, qs, undefined);
-		expect(left()).toHaveLength(0);
-		expect(calls.filter((c) => c.title === "B?")).toHaveLength(1);
-		if (outcome.kind === "answers") {
-			expect(outcome.results.map((r) => r.selectedOptions)).toEqual([["y"], ["p"]]);
-		} else {
-			throw new Error("expected answers");
-		}
-	});
-
-	test("revise-all re-asks every question, preserving answers until changed", async () => {
-		const qs = [
-			{ id: "a", question: "A?", options: [{ label: "x" }, { label: "y" }] },
-			{ id: "b", question: "B?", options: [{ label: "p" }, { label: "q" }] },
-		];
-		const { ui, left } = scriptedUi([
-			{ expect: { kind: "select", title: "A?" }, reply: pickOption("x") },
-			{ expect: { kind: "select", title: "B?" }, reply: pickOption("p") },
-			{ expect: { kind: "select", title: "Review your answers" }, reply: pickReviseAll() },
-			{ expect: { kind: "select", title: "A?" }, reply: pickOption("y") },
-			{ expect: { kind: "select", title: "B?" }, reply: pickOption("q") },
-			{ expect: { kind: "select", title: "Review your answers" }, reply: pickSubmit() },
-		]);
-		const outcome = await rpcFallbackAsk(ui, qs, undefined);
-		expect(left()).toHaveLength(0);
-		if (outcome.kind === "answers") {
-			expect(outcome.results.map((r) => r.selectedOptions)).toEqual([["y"], ["q"]]);
-		} else {
-			throw new Error("expected answers");
-		}
-	});
-
 	test("empty free-form input re-asks instead of answering", async () => {
 		const { ui } = scriptedUi([
 			{ expect: { kind: "select" }, reply: pickOther() },
 			{ expect: { kind: "input" }, reply: "   " },
 			{ expect: { kind: "select" }, reply: pickOption("pg") },
-			{ expect: { kind: "select" }, reply: pickSubmit() },
 		]);
 		const outcome = await rpcFallbackAsk(ui, oneQuestion, undefined);
 		expect(outcome).toEqual({
