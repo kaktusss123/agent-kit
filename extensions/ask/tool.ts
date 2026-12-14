@@ -518,8 +518,5 @@ async function askOneFallback(
 			writeAnswer(questionIndex, { selectedOptions: [label] });
 			return "answered";
 		}
-		// Review-only actions can never appear on a question dialog;
-		// treat them as unknown (defensive, keeps the mapper total).
-		if (++unknownAnswers >= 3) return "cancelled";
 	}
 }
