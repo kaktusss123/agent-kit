@@ -89,7 +89,7 @@ Usage:
   agent-kit status      show the host selection, the installed profile, link
                         state and launcher ownership
   agent-kit task <op>   task-workspace CLI (status, ensure, remove-lane,
-                        teardown, commit, hook); JSON in, JSON out;
+                        teardown, prune, commit, hook); JSON in, JSON out;
                         the core CLI is host-neutral
   agent-kit help        this text
 

@@ -11,6 +11,7 @@
  *   agent-kit task ensure        '{"branch": …, "source_path": …, …}'
  *   agent-kit task remove-lane   '{"task": …, "path": …}'
  *   agent-kit task teardown      '{"task": …}'
+ *   agent-kit task prune         [--dry-run | --apply] [--fetch] [--include-gone] [--path <dir>] | ['{"apply": …}']
  *   agent-kit task commit        '{"repo": …, "paths": […], "message": …, …}'
  *   agent-kit task current       '{"cwd": "<abs>", "selections": [{"task": …, "worktree": …}, …]}'
  *                                read-only, harness-neutral: the `task_current` projection (same as the
@@ -58,6 +59,7 @@ const REQUIRED: Record<string, string[]> = {
   ensure: ["branch", "source_path"],
   "remove-lane": ["task", "path"],
   teardown: ["task"],
+  prune: [],
   commit: ["repo", "message"],
 };
 
@@ -77,7 +79,7 @@ function usage(message: string): number {
   out({
     status: "usage_error",
     message,
-    usage: "agent-kit task <status|current|ensure|remove-lane|teardown|commit> ['<json params>' | -]",
+    usage: "agent-kit task <status|current|ensure|remove-lane|teardown|prune|commit> ['<json params>' | -]",
   });
   return 2;
 }
@@ -188,11 +190,49 @@ async function runFlow(op: string, params: Params, cwd: string, taskRoot: string
       return flows.removeTaskLane(params as unknown as Parameters<typeof flows.removeTaskLane>[0], cwd, { taskRoot });
     case "teardown":
       return flows.teardownTaskRepo(params as unknown as Parameters<typeof flows.teardownTaskRepo>[0], cwd, { taskRoot });
+    case "prune":
+      return flows.pruneTaskWorkspaces(params as unknown as Parameters<typeof flows.pruneTaskWorkspaces>[0], cwd, { taskRoot });
     case "commit":
       return flows.checkpointCommit(params as unknown as Parameters<typeof flows.checkpointCommit>[0], cwd, { taskRoot });
     default:
       throw new Error(`unknown operation '${op}'`);
   }
+}
+
+function parsePruneFlags(flagArgs: string[]): { ok: true; params: Params } | { ok: false; message: string } {
+  const params: Params = {};
+  let sawDryRun = false;
+  let sawApply = false;
+  for (let i = 0; i < flagArgs.length; i++) {
+    const token = flagArgs[i]!;
+    if (token === "--dry-run") {
+      sawDryRun = true;
+      params.apply = false;
+    } else if (token === "--apply") {
+      sawApply = true;
+      params.apply = true;
+    } else if (token === "--fetch") {
+      params.fetch = true;
+    } else if (token === "--include-gone") {
+      params.include_gone = true;
+    } else if (token === "--path") {
+      const value = flagArgs[++i];
+      if (!value || value.startsWith("--")) {
+        return { ok: false, message: "--path requires a directory argument" };
+      }
+      params.path = value;
+    } else if (token.startsWith("--path=")) {
+      const value = token.slice("--path=".length);
+      if (!value) return { ok: false, message: "--path requires a non-empty directory argument" };
+      params.path = value;
+    } else {
+      return { ok: false, message: `unknown prune option '${token}'` };
+    }
+  }
+  if (sawDryRun && sawApply) {
+    return { ok: false, message: "--dry-run and --apply cannot be combined" };
+  }
+  return { ok: true, params };
 }
 
 export async function main(argv: string[]): Promise<number> {
@@ -203,23 +243,40 @@ export async function main(argv: string[]): Promise<number> {
     return usage(`unknown hook '${arg ?? ""}'`);
   }
   if (!op || !(op in REQUIRED)) return usage(op ? `unknown operation '${op}'` : "missing operation");
-  if (extra.length > 0) return usage("expected a single JSON params argument");
 
   let params: Params = {};
-  const raw = arg === "-" ? readStdin() : arg;
-  if (raw !== undefined && raw.trim() !== "") {
-    try {
-      params = JSON.parse(raw) as Params;
-    } catch (e) {
-      return usage(`params are not valid JSON: ${(e as Error).message}`);
-    }
-    if (params === null || typeof params !== "object" || Array.isArray(params)) {
-      return usage("params must be a JSON object");
+  if (op === "prune" && arg !== undefined && arg.startsWith("--")) {
+    const parsed = parsePruneFlags([arg, ...extra]);
+    if (!parsed.ok) return usage(parsed.message);
+    params = parsed.params;
+  } else {
+    if (extra.length > 0) return usage("expected a single JSON params argument");
+    const raw = arg === "-" ? readStdin() : arg;
+    if (raw !== undefined && raw.trim() !== "") {
+      try {
+        params = JSON.parse(raw) as Params;
+      } catch (e) {
+        return usage(`params are not valid JSON: ${(e as Error).message}`);
+      }
+      if (params === null || typeof params !== "object" || Array.isArray(params)) {
+        return usage("params must be a JSON object");
+      }
     }
   }
   const missing = REQUIRED[op]!.filter((k) => typeof params[k] !== "string" || params[k] === "");
   if (op === "commit" && !Array.isArray(params.paths)) missing.push("paths");
   if (missing.length > 0) return usage(`missing required parameter(s): ${missing.join(", ")}`);
+
+  if (op === "prune") {
+    for (const key of ["apply", "fetch", "include_gone"] as const) {
+      if (params[key] !== undefined && typeof params[key] !== "boolean") {
+        return usage(`${key} must be a boolean`);
+      }
+    }
+    if (params.path !== undefined && (typeof params.path !== "string" || params.path === "")) {
+      return usage("path must be a non-empty string");
+    }
+  }
 
   if (op === "current") {
     if (!isAbsolute(params.cwd as string)) return usage("cwd must be an absolute path");

@@ -312,6 +312,393 @@ describe("teardown_task_repo success", () => {
   });
 });
 
+function makeRemoteRepo(name: string): { remote: string; source: string; clone: string } {
+  const base = tempDir(name);
+  const remote = join(base, "origin.git");
+  const source = join(base, "src");
+  const clone = join(base, "forge");
+  sh(base, "git", "init", "-q", "--bare", "-b", "main", remote);
+  sh(base, "git", "init", "-q", "-b", "main", source);
+  sh(source, "git", "config", "user.email", "test@example.invalid");
+  sh(source, "git", "config", "user.name", "Test");
+  writeFileSync(join(source, "README.md"), "init\n");
+  sh(source, "git", "add", "-A");
+  sh(source, "git", "commit", "-qm", "init");
+  sh(source, "git", "remote", "add", "origin", remote);
+  sh(source, "git", "push", "-q", "-u", "origin", "main");
+  sh(source, "git", "remote", "set-head", "origin", "main");
+  sh(base, "git", "clone", "-q", remote, clone);
+  sh(clone, "git", "config", "user.email", "forge@example.invalid");
+  sh(clone, "git", "config", "user.name", "Forge");
+  return { remote, source, clone };
+}
+
+describe("teardown_task_repo squash and cherry-pick detection", () => {
+  test("tears down a multi-commit squash-merged branch even with stale primary HEAD and gone upstream", async () => {
+    const taskRoot = tempDir("squash-tasks");
+    const { source, clone } = makeRemoteRepo("squash");
+    const ensured = await ensureTaskRepo(
+      { branch: "feat/squashed", source_path: source, base_ref: "origin/main" },
+      source,
+      { taskRoot },
+    );
+    expect(ensured.status).toBe("created");
+    const wt = (ensured as { worktree: string }).worktree;
+
+    writeFileSync(join(wt, "part1.txt"), "one\n");
+    sh(wt, "git", "add", "part1.txt");
+    sh(wt, "git", "commit", "-qm", "part 1");
+    writeFileSync(join(wt, "part2.txt"), "two\n");
+    sh(wt, "git", "add", "part2.txt");
+    sh(wt, "git", "commit", "-qm", "part 2");
+    sh(wt, "git", "push", "-q", "-u", "origin", "feat/squashed");
+
+    // Simulate GitHub/GitLab squash-merge on the remote + remote branch deletion,
+    // while another unrelated commit also landed on main first, and primary checkout
+    // HEAD was never pulled (remains on the old init commit).
+    sh(clone, "git", "fetch", "-q", "origin");
+    writeFileSync(join(clone, "other.txt"), "other\n");
+    sh(clone, "git", "add", "other.txt");
+    sh(clone, "git", "commit", "-qm", "other pr");
+    sh(clone, "git", "merge", "--squash", "-q", "origin/feat/squashed");
+    sh(clone, "git", "commit", "-qm", "feat: squashed (#1)");
+    sh(clone, "git", "push", "-q", "origin", "main");
+    sh(clone, "git", "push", "-q", "origin", "--delete", "feat/squashed");
+
+    sh(source, "git", "fetch", "-q", "--prune", "origin");
+
+    const r = await teardownTaskRepo({ task: "feat/squashed" }, source, { taskRoot });
+    expect(r.status).toBe("torn_down");
+    const repos = (r as { repos: { worktrees: { mergedBy: string; mergedInto: string }[] }[] }).repos;
+    expect(repos[0]!.worktrees[0]!.mergedBy).toBe("squash");
+    expect(repos[0]!.worktrees[0]!.mergedInto).toBe("origin/main");
+    expect(existsSync(wt)).toBe(false);
+    expect(sh(source, "git", "branch", "--list", "feat/squashed")).toBe("");
+  });
+
+  test("tears down a binary-only squash-merged branch", async () => {
+    const taskRoot = tempDir("squash-bin-tasks");
+    const source = makeSourceRepo("squash-bin", []);
+    const ensured = await ensureTaskRepo(
+      { branch: "feat/bin", source_path: source, base_ref: "main" },
+      source,
+      { taskRoot },
+    );
+    const wt = (ensured as { worktree: string }).worktree;
+    writeFileSync(join(wt, "blob.dat"), Buffer.from([0, 1, 2, 255, 0, 42]));
+    sh(wt, "git", "add", "blob.dat");
+    sh(wt, "git", "commit", "-qm", "add binary");
+
+    sh(source, "git", "merge", "--squash", "-q", "feat/bin");
+    sh(source, "git", "commit", "-qm", "squash binary");
+
+    const r = await teardownTaskRepo({ task: "feat/bin" }, source, { taskRoot });
+    expect(r.status).toBe("torn_down");
+    const repos = (r as { repos: { worktrees: { mergedBy: string }[] }[] }).repos;
+    expect(repos[0]!.worktrees[0]!.mergedBy).toBe("squash");
+  });
+
+  test("tears down a rebased/cherry-picked multi-commit branch", async () => {
+    const taskRoot = tempDir("cherry-tasks");
+    const source = makeSourceRepo("cherry", []);
+    const ensured = await ensureTaskRepo(
+      { branch: "feat/rebased", source_path: source, base_ref: "main" },
+      source,
+      { taskRoot },
+    );
+    const wt = (ensured as { worktree: string }).worktree;
+    writeFileSync(join(wt, "a.txt"), "a\n");
+    sh(wt, "git", "add", "a.txt");
+    sh(wt, "git", "commit", "-qm", "c1");
+    const c1 = sh(wt, "git", "rev-parse", "HEAD");
+    writeFileSync(join(wt, "b.txt"), "b\n");
+    sh(wt, "git", "add", "b.txt");
+    sh(wt, "git", "commit", "-qm", "c2");
+    const c2 = sh(wt, "git", "rev-parse", "HEAD");
+
+    writeFileSync(join(source, "unrelated.txt"), "u\n");
+    sh(source, "git", "add", "unrelated.txt");
+    sh(source, "git", "commit", "-qm", "unrelated");
+    sh(source, "git", "cherry-pick", c1, c2);
+
+    const r = await teardownTaskRepo({ task: "feat/rebased" }, source, { taskRoot });
+    expect(r.status).toBe("torn_down");
+    const repos = (r as { repos: { worktrees: { mergedBy: string }[] }[] }).repos;
+    expect(repos[0]!.worktrees[0]!.mergedBy).toBe("cherry");
+  });
+
+  test("refuses empty-tree commits, extra post-squash commits, and modified squash merges", async () => {
+    const taskRoot = tempDir("squash-refuse-tasks");
+    const source = makeSourceRepo("squash-refuse", []);
+
+    // 1. Empty commit on unmerged branch must not falsely match squash/cherry.
+    const emptyEnsured = await ensureTaskRepo(
+      { branch: "feat/empty", source_path: source, base_ref: "main" },
+      source,
+      { taskRoot },
+    );
+    const emptyWt = (emptyEnsured as { worktree: string }).worktree;
+    sh(emptyWt, "git", "commit", "-q", "--allow-empty", "-m", "empty");
+    writeFileSync(join(source, "m1.txt"), "m1\n");
+    sh(source, "git", "add", "m1.txt");
+    sh(source, "git", "commit", "-qm", "m1");
+    const emptyRes = await teardownTaskRepo({ task: "feat/empty" }, source, { taskRoot });
+    expect(emptyRes.status).toBe("branch_unmerged");
+
+    // 2. Squash-merged branch with an extra local commit added afterwards must refuse.
+    const extraEnsured = await ensureTaskRepo(
+      { branch: "feat/extra", source_path: source, base_ref: "main" },
+      source,
+      { taskRoot },
+    );
+    const extraWt = (extraEnsured as { worktree: string }).worktree;
+    writeFileSync(join(extraWt, "f.txt"), "v1\n");
+    sh(extraWt, "git", "add", "f.txt");
+    sh(extraWt, "git", "commit", "-qm", "v1");
+    sh(source, "git", "merge", "--squash", "-q", "feat/extra");
+    sh(source, "git", "commit", "-qm", "squash v1");
+    writeFileSync(join(extraWt, "f2.txt"), "unmerged followup\n");
+    sh(extraWt, "git", "add", "f2.txt");
+    sh(extraWt, "git", "commit", "-qm", "v2 local");
+    const extraRes = await teardownTaskRepo({ task: "feat/extra" }, source, { taskRoot });
+    expect(extraRes.status).toBe("branch_unmerged");
+
+    // 3. Conflict-edited squash merge (different diff on main) must refuse conservatively.
+    const conflictEnsured = await ensureTaskRepo(
+      { branch: "feat/conflict", source_path: source, base_ref: "main" },
+      source,
+      { taskRoot },
+    );
+    const conflictWt = (conflictEnsured as { worktree: string }).worktree;
+    writeFileSync(join(conflictWt, "c.txt"), "branch version\n");
+    sh(conflictWt, "git", "add", "c.txt");
+    sh(conflictWt, "git", "commit", "-qm", "branch c");
+    writeFileSync(join(source, "c.txt"), "edited version during conflict\n");
+    sh(source, "git", "add", "c.txt");
+    sh(source, "git", "commit", "-qm", "squash c edited");
+    const conflictRes = await teardownTaskRepo({ task: "feat/conflict" }, source, { taskRoot });
+    expect(conflictRes.status).toBe("branch_unmerged");
+
+    // 4. Multi-commit branch with two cherry-picked commits + one --allow-empty commit must refuse.
+    const halfEmptyEnsured = await ensureTaskRepo(
+      { branch: "feat/cherry-plus-empty", source_path: source, base_ref: "main" },
+      source,
+      { taskRoot },
+    );
+    const halfEmptyWt = (halfEmptyEnsured as { worktree: string }).worktree;
+    writeFileSync(join(halfEmptyWt, "he1.txt"), "he1\n");
+    sh(halfEmptyWt, "git", "add", "he1.txt");
+    sh(halfEmptyWt, "git", "commit", "-qm", "he real 1");
+    const he1 = sh(halfEmptyWt, "git", "rev-parse", "HEAD");
+    writeFileSync(join(halfEmptyWt, "he2.txt"), "he2\n");
+    sh(halfEmptyWt, "git", "add", "he2.txt");
+    sh(halfEmptyWt, "git", "commit", "-qm", "he real 2");
+    const he2 = sh(halfEmptyWt, "git", "rev-parse", "HEAD");
+    sh(halfEmptyWt, "git", "commit", "-q", "--allow-empty", "-m", "he empty");
+    writeFileSync(join(source, "he-diverge.txt"), "diverge\n");
+    sh(source, "git", "add", "he-diverge.txt");
+    sh(source, "git", "commit", "-qm", "diverge main");
+    sh(source, "git", "cherry-pick", he1, he2);
+    const halfEmptyRes = await teardownTaskRepo({ task: "feat/cherry-plus-empty" }, source, { taskRoot });
+    expect(halfEmptyRes.status).toBe("branch_unmerged");
+
+    // 5. Branch containing a merge commit with an unmerged edit must refuse cherry matching.
+    const mergeEditEnsured = await ensureTaskRepo(
+      { branch: "feat/merge-edit", source_path: source, base_ref: "main" },
+      source,
+      { taskRoot },
+    );
+    const mergeEditWt = (mergeEditEnsured as { worktree: string }).worktree;
+    writeFileSync(join(mergeEditWt, "me1.txt"), "me1\n");
+    sh(mergeEditWt, "git", "add", "me1.txt");
+    sh(mergeEditWt, "git", "commit", "-qm", "me1");
+    const me1 = sh(mergeEditWt, "git", "rev-parse", "HEAD");
+    writeFileSync(join(source, "main-side.txt"), "side\n");
+    sh(source, "git", "add", "main-side.txt");
+    sh(source, "git", "commit", "-qm", "main side");
+    sh(source, "git", "cherry-pick", me1);
+    sh(mergeEditWt, "git", "merge", "--no-commit", "--no-ff", "main");
+    writeFileSync(join(mergeEditWt, "evil.txt"), "only inside merge commit\n");
+    sh(mergeEditWt, "git", "add", "evil.txt");
+    sh(mergeEditWt, "git", "commit", "-qm", "merge with extra edit");
+    const mergeEditRes = await teardownTaskRepo({ task: "feat/merge-edit" }, source, { taskRoot });
+    expect(mergeEditRes.status).toBe("branch_unmerged");
+
+    // 6. Duplicate patch-id commits where only ONE was cherry-picked must refuse (multiplicity check).
+    const dupBaseLines = [
+      "sec1",
+      "ctx1",
+      "ctx2",
+      "ctx3",
+      "OLD",
+      "post1",
+      "post2",
+      "post3",
+      "pad1",
+      "pad2",
+      "sec2",
+      "ctx1",
+      "ctx2",
+      "ctx3",
+      "OLD",
+      "post1",
+      "post2",
+      "post3",
+      "",
+    ];
+    writeFileSync(join(source, "dup.txt"), dupBaseLines.join("\n"));
+    sh(source, "git", "add", "dup.txt");
+    sh(source, "git", "commit", "-qm", "seed dup");
+    const dupEnsured = await ensureTaskRepo(
+      { branch: "feat/dup-patch", source_path: source, base_ref: "main" },
+      source,
+      { taskRoot },
+    );
+    const dupWt = (dupEnsured as { worktree: string }).worktree;
+    // Commit 1 edits only the first block (OLD -> NEW).
+    const afterC1 = [...dupBaseLines];
+    afterC1[4] = "NEW";
+    writeFileSync(join(dupWt, "dup.txt"), afterC1.join("\n"));
+    sh(dupWt, "git", "add", "dup.txt");
+    sh(dupWt, "git", "commit", "-qm", "dup c1");
+    const dupC1 = sh(dupWt, "git", "rev-parse", "HEAD");
+    // Commit 2 makes an identical hunk edit with identical 3-line context in block 2.
+    const afterC2 = [...afterC1];
+    afterC2[14] = "NEW";
+    writeFileSync(join(dupWt, "dup.txt"), afterC2.join("\n"));
+    sh(dupWt, "git", "add", "dup.txt");
+    sh(dupWt, "git", "commit", "-qm", "dup c2");
+    const dupC2 = sh(dupWt, "git", "rev-parse", "HEAD");
+    // Prove the fixture really exercises duplicate patch-ids.
+    const pidOf = (sha: string) =>
+      execFileSync("git", ["patch-id", "--stable"], {
+        input: execFileSync("git", ["-C", dupWt, "show", "-p", sha], { encoding: "utf8" }),
+        encoding: "utf8",
+      })
+        .trim()
+        .split(/\s+/)[0];
+    expect(pidOf(dupC1)).toBe(pidOf(dupC2));
+    // Main diverges and cherry-picks ONLY dupC1, leaving dupC2 unmerged.
+    writeFileSync(join(source, "dup-diverge.txt"), "d\n");
+    sh(source, "git", "add", "dup-diverge.txt");
+    sh(source, "git", "commit", "-qm", "diverge before dup");
+    sh(source, "git", "cherry-pick", dupC1);
+    const dupRes = await teardownTaskRepo({ task: "feat/dup-patch" }, source, { taskRoot });
+    expect(dupRes.status).toBe("branch_unmerged");
+  });
+
+  test("ignores color.ui=always and custom format.pretty during squash and cherry detection", async () => {
+    const taskRoot = tempDir("git-config-tasks");
+    const source = makeSourceRepo("git-config", []);
+    sh(source, "git", "config", "color.ui", "always");
+    sh(source, "git", "config", "color.diff", "always");
+    sh(source, "git", "config", "format.pretty", "tformat:");
+
+    // Squash case under noisy git config.
+    const sqEnsured = await ensureTaskRepo(
+      { branch: "feat/cfg-squash", source_path: source, base_ref: "main" },
+      source,
+      { taskRoot },
+    );
+    const sqWt = (sqEnsured as { worktree: string }).worktree;
+    writeFileSync(join(sqWt, "s.txt"), "s\n");
+    sh(sqWt, "git", "add", "s.txt");
+    sh(sqWt, "git", "commit", "-qm", "s");
+    sh(source, "git", "merge", "--squash", "-q", "feat/cfg-squash");
+    sh(source, "git", "commit", "-qm", "squash s");
+    const sqRes = await teardownTaskRepo({ task: "feat/cfg-squash" }, source, { taskRoot });
+    expect(sqRes.status).toBe("torn_down");
+
+    // Multi-commit cherry-pick case under noisy git config.
+    const chEnsured = await ensureTaskRepo(
+      { branch: "feat/cfg-cherry", source_path: source, base_ref: "main" },
+      source,
+      { taskRoot },
+    );
+    const chWt = (chEnsured as { worktree: string }).worktree;
+    writeFileSync(join(chWt, "c1.txt"), "c1\n");
+    sh(chWt, "git", "add", "c1.txt");
+    sh(chWt, "git", "commit", "-qm", "c1");
+    const c1 = sh(chWt, "git", "rev-parse", "HEAD");
+    writeFileSync(join(chWt, "c2.txt"), "c2\n");
+    sh(chWt, "git", "add", "c2.txt");
+    sh(chWt, "git", "commit", "-qm", "c2");
+    const c2 = sh(chWt, "git", "rev-parse", "HEAD");
+    writeFileSync(join(source, "cfg-other.txt"), "o\n");
+    sh(source, "git", "add", "cfg-other.txt");
+    sh(source, "git", "commit", "-qm", "other");
+    sh(source, "git", "cherry-pick", c1, c2);
+    const chRes = await teardownTaskRepo({ task: "feat/cfg-cherry" }, source, { taskRoot });
+    expect(chRes.status).toBe("torn_down");
+  });
+
+  test("refuses protected branches inside a task workspace and preserves prune mode / expected snapshot guards", async () => {
+    const taskRoot = tempDir("protected-and-drift-tasks");
+    const { source } = makeRemoteRepo("protected-and-drift");
+
+    // 1. Protected branch (`main`) checked out inside a task workspace while primary is detached.
+    const ensured = await ensureTaskRepo(
+      { branch: "feat/switch-to-main", source_path: source, base_ref: "origin/main" },
+      source,
+      { taskRoot },
+    );
+    const wt = (ensured as { worktree: string }).worktree;
+    sh(source, "git", "checkout", "-q", "--detach", "HEAD");
+    sh(wt, "git", "checkout", "-q", "main");
+    writeFileSync(join(wt, "unpushed-main.txt"), "important\n");
+    sh(wt, "git", "add", "unpushed-main.txt");
+    sh(wt, "git", "commit", "-qm", "unpushed main commit");
+    const mainSha = sh(wt, "git", "rev-parse", "HEAD");
+
+    const protRes = await teardownTaskRepo({ task: "feat/switch-to-main" }, source, { taskRoot });
+    expect(protRes.status).toBe("protected_branch");
+    expect(existsSync(wt)).toBe(true);
+    expect(sh(source, "git", "rev-parse", "refs/heads/main")).toBe(mainSha);
+
+    // Also prove checkBranchMerged itself never matches local `refs/heads/main` against itself.
+    const { checkBranchMerged, getRepoCommonDir, resolveRepoMergeContext } = await import("./git.ts");
+    const commonDir = (await getRepoCommonDir(source))!;
+    const mergeCtx = await resolveRepoMergeContext(commonDir);
+    const selfCheck = await checkBranchMerged(commonDir, "main", mainSha, mergeCtx, {
+      mode: "teardown",
+      upstream: "origin/main",
+    });
+    expect(selfCheck.merged).toBe(false);
+
+    // 2. mergeMode="prune" and expectedWorktrees prevent open-PR downgrade and HEAD drift.
+    const openEnsured = await ensureTaskRepo(
+      { branch: "feat/open-drift", source_path: source, base_ref: "origin/main" },
+      source,
+      { taskRoot },
+    );
+    const openWt = (openEnsured as { worktree: string }).worktree;
+    writeFileSync(join(openWt, "o1.txt"), "o1\n");
+    sh(openWt, "git", "add", "o1.txt");
+    sh(openWt, "git", "commit", "-qm", "o1");
+    sh(openWt, "git", "push", "-q", "-u", "origin", "feat/open-drift");
+    const s1 = sh(openWt, "git", "rev-parse", "HEAD");
+
+    const pruneModeRes = await teardownTaskRepo({ task: "feat/open-drift" }, source, {
+      taskRoot,
+      mergeMode: "prune",
+    });
+    expect(pruneModeRes.status).toBe("branch_unmerged");
+
+    // Simulate drift between scan (s1) and teardown execution (s2) under allowUpstreamGone.
+    writeFileSync(join(openWt, "o2.txt"), "o2\n");
+    sh(openWt, "git", "add", "o2.txt");
+    sh(openWt, "git", "commit", "-qm", "o2");
+    const driftRes = await teardownTaskRepo({ task: "feat/open-drift" }, source, {
+      taskRoot,
+      mergeMode: "prune",
+      allowUpstreamGone: true,
+      expectedWorktrees: new Map([[realpathSync(openWt), { branch: "feat/open-drift", headSha: s1 }]]),
+    });
+    expect(driftRes.status).toBe("workspace_changed");
+    expect(existsSync(openWt)).toBe(true);
+  });
+});
+
 describe("remove_task_lane ownership guard", () => {
   test("refuses a lane with a live owner, removes it after release", async () => {
     const taskRoot = tempDir("lane-owned-tasks");

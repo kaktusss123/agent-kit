@@ -366,7 +366,7 @@ export default function (pi: ExtensionAPI): void {
     name: "teardown_task_repo",
     label: "Teardown Task Repo",
     description:
-      "Guarded teardown of one whole canonical task workspace: refuse when any worktree has uncommitted changes, when a task branch is checked out outside the workspace (e.g. by another session), or when a task branch has commits not contained in its upstream or base HEAD (non-force). On success: remove all repo worktrees registered under the task workspace, delete the task branches (non-force), and clean the task root metadata directory. Multi-repo workspaces are fully handled.",
+      "Guarded teardown of one whole canonical task workspace: refuse when any worktree has uncommitted changes, when a live owner holds a worktree, when a task branch is checked out outside the workspace (e.g. by another session), or when a task branch has commits not contained in its upstream or integration branches (checked via ancestor, squash patch-id, and per-commit patch-id matching). On success: remove all repo worktrees registered under the task workspace, delete the task branches, and clean the task root metadata directory. Multi-repo workspaces are fully handled.",
     parameters: tb.Object({
       task: tb.String({
         description: "Canonical task identity (workspace name, as task_status reports it)",

@@ -46,6 +46,18 @@ not mislabeled as a missing workspace.
   resets, or detaches.
 - **`remove_task_lane`** — safely remove one clean secondary lane from its
   managed task workspace (canonical worktrees rejected; non-force only).
+- **`teardown_task_repo`** — guarded teardown of one canonical task workspace
+  (refuses dirty worktrees, live owners, `branch_in_use`, unexpected layouts,
+  and unmerged branches; recognizes regular merges, squash merges, and
+  rebased/cherry-picked linear branches via read-only `git patch-id --stable`).
+- **`agent-kit task prune`** — explicit CLI sweep over managed task workspaces
+  using pure local Git facts (`--dry-run` default, `--apply` removes proven
+  merged clean/unowned workspaces, `--fetch` runs `git fetch --prune --no-prune-tags --all`
+  per source repo first, `--include-gone` includes clean/unowned `[gone]`
+  upstreams, `--path <dir>` scopes to one repository; JSON params also accepted).
+  Note: clean, unowned 0-commit workspaces (for example a `/spec`-only workspace
+  before its first commit) are ancestors of their base target and appear in
+  `merged` with their `artifacts` listed; inspect `--dry-run` before `--apply`.
 - **`checkpoint_commit`** — stage exact paths and commit within a repository.
   Blocks primary-checkout commits unless `allow_primary=true`, rejects
   secret-like paths, verifies paths inside the repo, enforces exact staging,

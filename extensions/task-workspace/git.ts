@@ -55,7 +55,7 @@ function streamText(stream: Readable): Promise<string> {
 
 // Host-neutral git runner: node child_process,
 // async so long operations (fetch) never block the host event loop.
-export async function git(
+async function gitRaw(
   cwd: string,
   ...args: string[]
 ): Promise<{ ok: boolean; stdout: string; stderr: string }> {
@@ -70,7 +70,15 @@ export async function git(
     streamText(proc.stderr),
     exited.promise,
   ]);
-  return { ok: exitCode === 0, stdout: stdout.trim(), stderr: stderr.trim() };
+  return { ok: exitCode === 0, stdout, stderr };
+}
+
+export async function git(
+  cwd: string,
+  ...args: string[]
+): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  const res = await gitRaw(cwd, ...args);
+  return { ok: res.ok, stdout: res.stdout.trim(), stderr: res.stderr.trim() };
 }
 
 
@@ -582,7 +590,7 @@ function parseHeadBranch(raw: string): string | null {
   return null;
 }
 
-function resolveCommonDirFromPointer(worktree: string, gitFileContent: string): PointerCommonDirResult {
+export function resolveCommonDirFromPointer(worktree: string, gitFileContent: string): PointerCommonDirResult {
   const target = parseGitdirTarget(gitFileContent);
   if (!target) return { status: "fallback" };
   try {
@@ -691,7 +699,7 @@ interface DiscoveredWorktree {
 
 /** True when a Dirent is a directory, symlink, or DT_UNKNOWN (on Linux XFS
  *  ftype=0, NFS, or FUSE mounts where every `is*()` method returns false). */
-function couldBeDirOrSymlink(entry: {
+export function couldBeDirOrSymlink(entry: {
   isDirectory(): boolean;
   isSymbolicLink(): boolean;
   isFile(): boolean;
@@ -865,7 +873,7 @@ function createLimiter(limit: number) {
 }
 
 /** `fn` over `items` with at most `limit` in flight; results keep input order. */
-async function mapConcurrent<T, R>(
+export async function mapConcurrent<T, R>(
   items: readonly T[],
   limit: number,
   fn: (item: T) => Promise<R>,
@@ -1054,5 +1062,662 @@ export function managedWorktreeHint(root: string, taskRoot: string): string | nu
     if (underTaskRoot(wt, taskRoot)) managed.push(wt);
   }
   return formatManagedHint(managed);
+}
+
+// ─── Pure-Git merge & integration target inspection ─────────────────────
+
+export const PROTECTED_BRANCHES = new Set(["main", "master", "develop"]);
+const ZERO_HASH = "0000000000000000000000000000000000000000";
+const MAX_SQUASH_SCAN_COMMITS = 500;
+
+/** Canonical diff config/flags shared by `git diff`, `git show -p`, and
+ *  `git log -p` so user ~/.gitconfig preferences (including color.ui=always)
+ *  never skew `git patch-id --stable`. */
+const CANONICAL_DIFF_CONFIG = [
+  "-c",
+  "color.ui=false",
+  "-c",
+  "color.diff=false",
+  "-c",
+  "diff.noprefix=false",
+  "-c",
+  "diff.mnemonicPrefix=false",
+  "-c",
+  "diff.algorithm=myers",
+];
+const CANONICAL_PATCH_DIFF_ARGS = [
+  "--no-color",
+  "--no-ext-diff",
+  "--no-textconv",
+  "--no-renames",
+  "--binary",
+  "--src-prefix=a/",
+  "--dst-prefix=b/",
+];
+
+export interface IntegrationTarget {
+  name: string;
+  sha: string;
+  /** Full Git refname (`refs/remotes/...` or `refs/heads/...`), or null for `HEAD`. */
+  fullRef: string | null;
+}
+
+export interface RepoMergeContext {
+  headSha: string | null;
+  headBranch: string | null;
+  remotes: string[];
+  /** Resolved refs keyed by full refname (`refs/remotes/origin/main`, `refs/heads/main`, ...). */
+  refs: Map<string, string>;
+  /** Targets used by explicit `teardown` (remote defaults/protected, local protected, and HEAD). */
+  teardownTargets: IntegrationTarget[];
+  /** Targets used by bulk `prune` (never treats an unrelated feature branch on HEAD as merged). */
+  pruneTargets: IntegrationTarget[];
+}
+
+export type MergeMethod = "ancestor" | "squash" | "cherry";
+
+export type BranchMergeResult =
+  | {
+      merged: true;
+      method: MergeMethod;
+      target: string;
+      /** True when `git branch -d` may refuse (squash/cherry/remote ahead of HEAD), requiring verified `branch -D`. */
+      needsForceDelete: boolean;
+    }
+  | {
+      merged: false;
+      upstreamGone: boolean;
+      target: string | null;
+    };
+
+export type PatchIdCache = {
+  /** Cached tree-only `filesKey -> commitSha[]` index keyed by `${commonDir}\0${targetSha}`. */
+  fileIndexByTarget: Map<string, Promise<Map<string, string[]> | null>>;
+  /** Cached per-commit canonical `patch-id` keyed by `${commonDir}\0${commitSha}`. */
+  patchIdByCommit: Map<string, string | null>;
+  /** Optional lower-bound ancestor SHA per `${commonDir}\0${targetSha}` (e.g. from `merge-base --octopus`). */
+  floors: Map<string, string>;
+};
+
+export function createPatchIdCache(): PatchIdCache {
+  return {
+    fileIndexByTarget: new Map(),
+    patchIdByCommit: new Map(),
+    floors: new Map(),
+  };
+}
+
+/** Stream a git diff/log command directly into `git patch-id --stable` in pure
+ *  read-only mode (zero objects written to `.git`, zero temp files). Returns
+ *  `patchId -> commitSha[]` (`0000...` for raw `git diff`). */
+async function gitPipePatchIdMap(
+  commonDir: string,
+  gitArgs: string[],
+): Promise<Map<string, string[]> | null> {
+  return await new Promise<Map<string, string[]> | null>((resolveResult) => {
+    const p1 = spawn(configuredGitExecutable, ["-C", commonDir, ...gitArgs], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const p2 = spawn(configuredGitExecutable, ["patch-id", "--stable"], {
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+
+    let settled = false;
+    const finish = (value: Map<string, string[]> | null) => {
+      if (settled) return;
+      settled = true;
+      resolveResult(value);
+    };
+
+    const chunks: Buffer[] = [];
+    let code1: number | null = null;
+    let code2: number | null = null;
+    let outEnded = false;
+
+    const tryComplete = () => {
+      if (code1 === null || code2 === null || !outEnded) return;
+      if (code1 !== 0 || code2 !== 0) {
+        finish(null);
+        return;
+      }
+      const ids = new Map<string, string[]>();
+      const text = Buffer.concat(chunks).toString("utf8");
+      for (const line of text.split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const [pid = "", commitSha = ""] = trimmed.split(/\s+/);
+        if (!pid || pid === ZERO_HASH) continue;
+        const list = ids.get(pid);
+        if (list) list.push(commitSha);
+        else ids.set(pid, [commitSha]);
+      }
+      finish(ids);
+    };
+
+    p1.on("error", () => {
+      p2.kill();
+      finish(null);
+    });
+    p2.on("error", () => {
+      p1.kill();
+      finish(null);
+    });
+    p2.stdin.on("error", () => {
+      // Ignore EPIPE if patch-id exits early.
+    });
+    p1.stdout.pipe(p2.stdin);
+    p2.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
+    p2.stdout.on("end", () => {
+      outEnded = true;
+      tryComplete();
+    });
+    p1.on("close", (code) => {
+      code1 = code ?? -1;
+      tryComplete();
+    });
+    p2.on("close", (code) => {
+      code2 = code ?? -1;
+      tryComplete();
+    });
+  });
+}
+
+function shortTargetName(fullRef: string): string {
+  if (fullRef.startsWith("refs/remotes/")) return fullRef.slice("refs/remotes/".length);
+  if (fullRef.startsWith("refs/heads/")) return fullRef.slice("refs/heads/".length);
+  return fullRef;
+}
+
+/** Collect integration targets and remote-tracking refs for one repository in
+ *  a single batch of read-only git calls (reused across worktrees in `prune`). */
+export async function resolveRepoMergeContext(commonDir: string): Promise<RepoMergeContext> {
+  const [refsRes, headShaRes, headBranchRes, remotesRes] = await Promise.all([
+    git(
+      commonDir,
+      "--no-optional-locks",
+      "for-each-ref",
+      "--format=%(refname)\t%(objectname)\t%(symref)",
+      "refs/heads/main",
+      "refs/heads/master",
+      "refs/heads/develop",
+      "refs/remotes",
+    ),
+    git(commonDir, "--no-optional-locks", "rev-parse", "--verify", "--quiet", "HEAD"),
+    git(commonDir, "--no-optional-locks", "symbolic-ref", "--quiet", "--short", "HEAD"),
+    git(commonDir, "--no-optional-locks", "remote"),
+  ]);
+
+  const refs = new Map<string, string>();
+  const remoteDefaultSymrefs: string[] = [];
+  if (refsRes.ok && refsRes.stdout) {
+    for (const line of refsRes.stdout.split("\n")) {
+      if (!line) continue;
+      const [refname, oid, symref] = line.split("\t");
+      if (!refname || !oid) continue;
+      refs.set(refname, oid);
+      if (refname.startsWith("refs/remotes/") && refname.endsWith("/HEAD") && symref) {
+        remoteDefaultSymrefs.push(symref);
+      }
+    }
+  }
+
+  const remotes = remotesRes.ok && remotesRes.stdout
+    ? remotesRes.stdout.split("\n").map((r) => r.trim()).filter(Boolean)
+    : [];
+  // Prefer `origin` first when ordering remote integration targets.
+  remotes.sort((a, b) => (a === "origin" ? -1 : b === "origin" ? 1 : a.localeCompare(b)));
+
+  const headSha = headShaRes.ok && headShaRes.stdout ? headShaRes.stdout : null;
+  const headBranch = headBranchRes.ok && headBranchRes.stdout ? headBranchRes.stdout : null;
+
+  const baseTargets: IntegrationTarget[] = [];
+  const seenNames = new Set<string>();
+  const addRef = (fullRef: string) => {
+    const sha = refs.get(fullRef);
+    if (!sha) return;
+    const name = shortTargetName(fullRef);
+    if (seenNames.has(name)) return;
+    seenNames.add(name);
+    baseTargets.push({ name, sha, fullRef });
+  };
+
+  // 1. Remote default symrefs (origin first).
+  remoteDefaultSymrefs.sort((a, b) =>
+    a.startsWith("refs/remotes/origin/") ? -1 : b.startsWith("refs/remotes/origin/") ? 1 : a.localeCompare(b),
+  );
+  for (const sym of remoteDefaultSymrefs) addRef(sym);
+
+  // 2. Protected integration branches on remotes.
+  for (const remote of remotes) {
+    for (const branch of ["main", "master", "develop"]) {
+      addRef(`refs/remotes/${remote}/${branch}`);
+    }
+  }
+
+  // 3. Local protected integration branches.
+  for (const branch of ["main", "master", "develop"]) {
+    addRef(`refs/heads/${branch}`);
+  }
+
+  const teardownTargets = [...baseTargets];
+  if (headSha && !seenNames.has("HEAD")) {
+    teardownTargets.push({ name: "HEAD", sha: headSha, fullRef: null });
+  }
+
+  const pruneTargets = [...baseTargets];
+  const headIsIntegration =
+    headSha !== null &&
+    ((remotes.length === 0 && baseTargets.length === 0) ||
+      (headBranch !== null && PROTECTED_BRANCHES.has(headBranch)));
+  if (headIsIntegration && !seenNames.has("HEAD")) {
+    pruneTargets.push({ name: "HEAD", sha: headSha!, fullRef: null });
+  }
+
+  return { headSha, headBranch, remotes, refs, teardownTargets, pruneTargets };
+}
+
+async function resolveUpstreamSha(
+  commonDir: string,
+  ctx: RepoMergeContext,
+  upstream: string | null,
+): Promise<{ exists: boolean; sha: string | null }> {
+  if (!upstream) return { exists: false, sha: null };
+  const remoteSha = ctx.refs.get(`refs/remotes/${upstream}`);
+  if (remoteSha) return { exists: true, sha: remoteSha };
+  const headSha = ctx.refs.get(`refs/heads/${upstream}`);
+  if (headSha) return { exists: true, sha: headSha };
+  if (upstream.startsWith("refs/")) {
+    const direct = ctx.refs.get(upstream);
+    if (direct) return { exists: true, sha: direct };
+  }
+  // Local non-protected upstreams (e.g. a branch tracking another local branch)
+  // are not in the preloaded `refs/heads/{main,master,develop}` set; verify
+  // under `refs/heads/` explicitly so a same-named tag cannot mask a deleted branch.
+  if (!ctx.remotes.some((r) => upstream.startsWith(`${r}/`))) {
+    const refSpec = upstream.startsWith("refs/") ? `${upstream}^{commit}` : `refs/heads/${upstream}^{commit}`;
+    const check = await git(commonDir, "--no-optional-locks", "rev-parse", "--verify", "--quiet", refSpec);
+    if (check.ok && check.stdout) return { exists: true, sha: check.stdout };
+  }
+  return { exists: false, sha: null };
+}
+
+async function isAncestor(commonDir: string, childSha: string, parentSha: string): Promise<boolean> {
+  if (childSha === parentSha) return true;
+  const r = await git(commonDir, "--no-optional-locks", "merge-base", "--is-ancestor", childSha, parentSha);
+  return r.ok;
+}
+
+function canonicalFilesKey(files: string[]): string {
+  if (files.length === 0) return "";
+  if (files.length === 1) return files[0]!;
+  return [...files].sort().join("\0");
+}
+
+/** Parse `git log --no-merges --no-renames --name-only -z --format=tformat:%x00%H`
+ *  into `{ sha, filesKey }[]`. Because Git paths cannot be empty, every `""`
+ *  token unambiguously introduces a commit SHA; Git inserts a single leading
+ *  `\n` before the first file token of a non-empty commit. */
+function parseCommitFilesLog(raw: string): { sha: string; filesKey: string }[] {
+  const entries: { sha: string; filesKey: string }[] = [];
+  if (!raw) return entries;
+  const tokens = raw.split("\0");
+  let i = 0;
+  while (i < tokens.length) {
+    if (tokens[i] !== "") {
+      i++;
+      continue;
+    }
+    const sha = tokens[i + 1];
+    if (!sha) break;
+    i += 2;
+    const files: string[] = [];
+    let firstFile = true;
+    while (i < tokens.length && tokens[i] !== "") {
+      let tok = tokens[i]!;
+      if (firstFile && tok.startsWith("\n")) tok = tok.slice(1);
+      firstFile = false;
+      files.push(tok);
+      i++;
+    }
+    entries.push({ sha, filesKey: canonicalFilesKey(files) });
+  }
+  return entries;
+}
+
+async function loadCommitFileIndex(
+  commonDir: string,
+  revRange: string,
+): Promise<Map<string, string[]> | null> {
+  const res = await gitRaw(
+    commonDir,
+    "--no-optional-locks",
+    "log",
+    "--no-merges",
+    "-n",
+    String(MAX_SQUASH_SCAN_COMMITS),
+    "--no-renames",
+    "--name-only",
+    "-z",
+    "--format=tformat:%x00%H",
+    revRange,
+  );
+  if (!res.ok) return null;
+  const index = new Map<string, string[]>();
+  for (const { sha, filesKey } of parseCommitFilesLog(res.stdout)) {
+    if (!filesKey) continue;
+    const list = index.get(filesKey);
+    if (list) list.push(sha);
+    else index.set(filesKey, [sha]);
+  }
+  return index;
+}
+
+/** Tree-only `filesKey -> commitSha[]` index for a target ref. Identical
+ *  `--no-renames` changed-file sets are a necessary condition for identical
+ *  `git patch-id --stable` (file headers are hashed), so indexing trees first
+ *  avoids rendering full diffs across unrelated history. */
+function getTargetFileIndex(
+  commonDir: string,
+  mergeBase: string,
+  targetSha: string,
+  cache?: PatchIdCache,
+): Promise<Map<string, string[]> | null> {
+  if (!cache) {
+    return loadCommitFileIndex(commonDir, `${mergeBase}..${targetSha}`);
+  }
+  const key = `${commonDir}\0${targetSha}`;
+  const cached = cache.fileIndexByTarget.get(key);
+  if (cached) return cached;
+  const floor = cache.floors.get(key);
+  const revRange = floor && floor !== targetSha ? `${floor}..${targetSha}` : targetSha;
+  const pending = loadCommitFileIndex(commonDir, revRange);
+  cache.fileIndexByTarget.set(key, pending);
+  return pending;
+}
+
+/** Resolve canonical `patch-id --stable` for specific candidate target commits,
+ *  rendering diffs ONLY for commits that already passed the file-set filter. */
+async function getCommitPatchIds(
+  commonDir: string,
+  commitShas: readonly string[],
+  cache?: PatchIdCache,
+): Promise<Map<string, string | null>> {
+  const result = new Map<string, string | null>();
+  const missing: string[] = [];
+  for (const sha of new Set(commitShas)) {
+    if (!sha) continue;
+    const key = `${commonDir}\0${sha}`;
+    if (cache && cache.patchIdByCommit.has(key)) {
+      result.set(sha, cache.patchIdByCommit.get(key) ?? null);
+    } else {
+      missing.push(sha);
+    }
+  }
+  if (missing.length > 0) {
+    const pidMap = await gitPipePatchIdMap(commonDir, [
+      "--no-optional-locks",
+      ...CANONICAL_DIFF_CONFIG,
+      "show",
+      "--no-merges",
+      "--format=commit %H",
+      "-p",
+      ...CANONICAL_PATCH_DIFF_ARGS,
+      ...missing,
+    ]);
+    const shaToPid = new Map<string, string>();
+    if (pidMap) {
+      for (const [pid, shas] of pidMap) {
+        for (const s of shas) shaToPid.set(s, pid);
+      }
+    }
+    for (const sha of missing) {
+      const pid = shaToPid.get(sha) ?? null;
+      result.set(sha, pid);
+      if (cache) cache.patchIdByCommit.set(`${commonDir}\0${sha}`, pid);
+    }
+  }
+  return result;
+}
+
+/** Precompute a common ancestor floor per `(commonDir, targetSha)` using
+ *  `git merge-base --octopus` so shared file-index scans walk only commits
+ *  after the oldest candidate branch point instead of the full history. */
+export async function computePatchScanFloor(
+  commonDir: string,
+  targetSha: string,
+  branchShas: readonly string[],
+): Promise<string | null> {
+  const unique = [...new Set(branchShas.filter(Boolean))];
+  if (unique.length === 0) return null;
+  const res = await git(commonDir, "--no-optional-locks", "merge-base", "--octopus", targetSha, ...unique);
+  return res.ok && res.stdout ? res.stdout : null;
+}
+
+/** Determine whether a branch is safely merged into an integration target using
+ *  pure local Git facts: ancestor (`merge-base`), squash-merge (net diff via
+ *  tree file-set filter + `git patch-id --stable`), and rebased/cherry-picked
+ *  linear commits (per-commit file-set filter + `git patch-id --stable`).
+ *  Never touches `.git/objects` or calls any forge API. */
+export async function checkBranchMerged(
+  commonDir: string,
+  branch: string,
+  branchSha: string,
+  ctx: RepoMergeContext,
+  opts: {
+    mode: "teardown" | "prune";
+    upstream: string | null;
+    patchIdCache?: PatchIdCache;
+  },
+): Promise<BranchMergeResult> {
+  const up = await resolveUpstreamSha(commonDir, ctx, opts.upstream);
+  const upstreamGone = Boolean(opts.upstream && !up.exists);
+  const rawTargets = opts.mode === "prune" ? ctx.pruneTargets : ctx.teardownTargets;
+  const fallbackTarget = opts.upstream ?? rawTargets[0]?.name ?? ctx.headSha ?? null;
+
+  if (!branchSha) {
+    return { merged: false, upstreamGone, target: fallbackTarget };
+  }
+
+  // 1. Explicit teardown keeps Git's `branch -d` semantics: a branch already
+  // contained in its own existing upstream is safe to remove locally. Prune
+  // never treats an open PR branch pushed to its own upstream as merged.
+  if (opts.mode === "teardown" && up.exists && up.sha) {
+    if (await isAncestor(commonDir, branchSha, up.sha)) {
+      return { merged: true, method: "ancestor", target: opts.upstream!, needsForceDelete: false };
+    }
+  }
+
+  // Deduplicate integration targets by SHA, preserving highest-priority name.
+  // Never match a branch against its own local ref (`refs/heads/<branch>` or HEAD on itself).
+  const selfHeadRef = `refs/heads/${branch}`;
+  const uniqueTargets: IntegrationTarget[] = [];
+  const seenShas = new Set<string>();
+  for (const t of rawTargets) {
+    if (t.fullRef === selfHeadRef) continue;
+    if (t.name === "HEAD" && ctx.headBranch === branch) continue;
+    if (seenShas.has(t.sha)) continue;
+    seenShas.add(t.sha);
+    uniqueTargets.push(t);
+  }
+
+  // 2. Single `merge-base` per target serves both the direct-ancestor check
+  // (`mergeBase === branchSha`) and the squash/cherry lower bound in step 3.
+  const targetBases: { target: IntegrationTarget; mergeBase: string }[] = [];
+  for (const t of uniqueTargets) {
+    let mergeBase: string | null = null;
+    if (branchSha === t.sha) {
+      mergeBase = branchSha;
+    } else {
+      const mbRes = await git(commonDir, "--no-optional-locks", "merge-base", t.sha, branchSha);
+      mergeBase = mbRes.ok && mbRes.stdout ? mbRes.stdout : null;
+    }
+    if (mergeBase === branchSha) {
+      // Git's `branch -d` checks existing upstream when set, otherwise HEAD.
+      const gitBranchDPasses = up.exists && up.sha
+        ? await isAncestor(commonDir, branchSha, up.sha)
+        : ctx.headSha !== null && (await isAncestor(commonDir, branchSha, ctx.headSha));
+      return {
+        merged: true,
+        method: "ancestor",
+        target: t.name,
+        needsForceDelete: !gitBranchDPasses,
+      };
+    }
+    if (mergeBase && mergeBase !== t.sha) {
+      targetBases.push({ target: t, mergeBase });
+    }
+  }
+
+  const isPostBaseCommit = async (commitSha: string, mergeBase: string): Promise<boolean> => {
+    if (!commitSha) return false;
+    if (!opts.patchIdCache) return true;
+    return !(await isAncestor(commonDir, commitSha, mergeBase));
+  };
+
+  // 3. Squash-merge and rebased/cherry-picked checks: fast tree-only file-set
+  // lookup first, rendering diffs + `git patch-id --stable` ONLY for target
+  // commits whose changed-file set matches.
+  for (const { target: t, mergeBase } of targetBases) {
+    const fileIndex = await getTargetFileIndex(commonDir, mergeBase, t.sha, opts.patchIdCache);
+    if (!fileIndex || fileIndex.size === 0) continue;
+
+    // 3a. Squash-merge via net branch diff file-set + canonical patch-id.
+    const diffNamesRes = await gitRaw(
+      commonDir,
+      "--no-optional-locks",
+      "diff",
+      "--no-renames",
+      "--name-only",
+      "-z",
+      mergeBase,
+      branchSha,
+    );
+    if (diffNamesRes.ok && diffNamesRes.stdout) {
+      const branchFiles = diffNamesRes.stdout.split("\0").filter(Boolean);
+      const branchFilesKey = canonicalFilesKey(branchFiles);
+      const candidateCommits = branchFilesKey ? fileIndex.get(branchFilesKey) : undefined;
+      if (candidateCommits && candidateCommits.length > 0) {
+        const [branchPids, commitPids] = await Promise.all([
+          gitPipePatchIdMap(commonDir, [
+            "--no-optional-locks",
+            ...CANONICAL_DIFF_CONFIG,
+            "diff",
+            ...CANONICAL_PATCH_DIFF_ARGS,
+            mergeBase,
+            branchSha,
+          ]),
+          getCommitPatchIds(commonDir, candidateCommits, opts.patchIdCache),
+        ]);
+        if (branchPids && branchPids.size === 1) {
+          const [branchPid] = branchPids.keys();
+          for (const candidateSha of candidateCommits) {
+            if (commitPids.get(candidateSha) === branchPid && (await isPostBaseCommit(candidateSha, mergeBase))) {
+              return {
+                merged: true,
+                method: "squash",
+                target: t.name,
+                needsForceDelete: true,
+              };
+            }
+          }
+        }
+      }
+    }
+
+    // 3b. Rebased / cherry-picked multi-commit linear branch: for single-commit
+    // branches step 3a already checked the exact commit diff against the same
+    // target index. Branches with merge commits are skipped because per-commit
+    // inspection does not cover conflict-resolution edits inside a merge commit.
+    const commitsRes = await git(commonDir, "--no-optional-locks", "rev-list", "--parents", `${mergeBase}..${branchSha}`);
+    const commitLines = commitsRes.ok && commitsRes.stdout
+      ? commitsRes.stdout.split("\n").filter(Boolean)
+      : [];
+    const hasMergeCommit = commitLines.some((line) => line.split(" ").length > 2);
+    if (!hasMergeCommit && commitLines.length > 1 && commitLines.length <= MAX_SQUASH_SCAN_COMMITS) {
+      const branchLogRes = await gitRaw(
+        commonDir,
+        "--no-optional-locks",
+        "log",
+        "--no-merges",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        "--format=tformat:%x00%H",
+        `${mergeBase}..${branchSha}`,
+      );
+      if (branchLogRes.ok && branchLogRes.stdout) {
+        const branchCommitFiles = parseCommitFilesLog(branchLogRes.stdout);
+        // Fail closed unless every commit on the linear branch changes at least
+        // one file (excluding `--allow-empty`) and has a file-set match on target.
+        const candidatePool = new Set<string>();
+        let allHaveFileCandidates = branchCommitFiles.length === commitLines.length;
+        if (allHaveFileCandidates) {
+          for (const entry of branchCommitFiles) {
+            const matches = entry.filesKey ? fileIndex.get(entry.filesKey) : undefined;
+            if (!matches || matches.length === 0) {
+              allHaveFileCandidates = false;
+              break;
+            }
+            for (const sha of matches) candidatePool.add(sha);
+          }
+        }
+        if (allHaveFileCandidates && candidatePool.size > 0) {
+          const [perCommitPids, targetCommitPids] = await Promise.all([
+            gitPipePatchIdMap(commonDir, [
+              "--no-optional-locks",
+              ...CANONICAL_DIFF_CONFIG,
+              "log",
+              "--no-merges",
+              "--format=commit %H",
+              "-p",
+              ...CANONICAL_PATCH_DIFF_ARGS,
+              `${mergeBase}..${branchSha}`,
+            ]),
+            getCommitPatchIds(commonDir, [...candidatePool], opts.patchIdCache),
+          ]);
+          if (perCommitPids) {
+            const targetShasByPid = new Map<string, string[]>();
+            for (const [sha, pid] of targetCommitPids) {
+              if (!pid) continue;
+              const list = targetShasByPid.get(pid);
+              if (list) list.push(sha);
+              else targetShasByPid.set(pid, [sha]);
+            }
+            let emittedCount = 0;
+            let allMatched = true;
+            for (const [pid, shas] of perCommitPids) {
+              emittedCount += shas.length;
+              const matched = targetShasByPid.get(pid);
+              if (!matched || matched.length < shas.length) {
+                allMatched = false;
+                break;
+              }
+              let postBaseCount = 0;
+              for (const candidateSha of matched) {
+                if (await isPostBaseCommit(candidateSha, mergeBase)) {
+                  postBaseCount++;
+                  if (postBaseCount >= shas.length) break;
+                }
+              }
+              if (postBaseCount < shas.length) {
+                allMatched = false;
+                break;
+              }
+            }
+            if (allMatched && emittedCount === commitLines.length) {
+              return {
+                merged: true,
+                method: "cherry",
+                target: t.name,
+                needsForceDelete: true,
+              };
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return { merged: false, upstreamGone, target: fallbackTarget };
 }
 
