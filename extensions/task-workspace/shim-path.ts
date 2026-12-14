@@ -1,7 +1,9 @@
 import {
   accessSync,
+  closeSync,
   constants as fsConstants,
-  readFileSync,
+  openSync,
+  readSync,
   realpathSync,
   statSync,
 } from "node:fs";
@@ -10,21 +12,53 @@ import { isAbsolute, join, resolve } from "node:path";
 /** First line of the marker comment inside `shim/git`. */
 const SHIM_MARKER = "# task-workspace git PATH shim";
 
+/** Only the first two lines can carry the shebang and marker comment; reading
+ *  a small prefix avoids loading a multi-megabyte real `git` binary. */
+const SHIM_PROBE_BYTES = 512;
+
 /** Invariant: a task-workspace shim copy — from any install, reached via
  * any symlink path — is never resolved as real git. The shim script starts
  * with a shebang followed by the marker comment, so both of its first two
  * lines are checked against the marker. Unreadable candidates are simply
  * not excluded by content; the lookup stays fail-open. */
 export function isShimScript(candidate: string): boolean {
-  let content: string;
+  let fd: number;
   try {
-    content = readFileSync(candidate, "utf8");
+    fd = openSync(candidate, "r");
   } catch {
     return false;
   }
-  const [first, second] = content.split("\n");
-  if (first?.startsWith(SHIM_MARKER)) return true;
-  return first?.startsWith("#!") === true && second?.startsWith(SHIM_MARKER) === true;
+  try {
+    const buf = Buffer.allocUnsafe(SHIM_PROBE_BYTES);
+    const bytesRead = readSync(fd, buf, 0, SHIM_PROBE_BYTES, 0);
+    // Binary executables (Mach-O, ELF) never begin with `#` (0x23).
+    if (bytesRead === 0 || buf[0] !== 0x23) return false;
+    const head = buf.toString("utf8", 0, bytesRead);
+    const nl1 = head.indexOf("\n");
+    const first = nl1 === -1 ? head : head.slice(0, nl1);
+    if (first.startsWith(SHIM_MARKER)) return true;
+    if (!first.startsWith("#!") || nl1 === -1) return false;
+    const nl2 = head.indexOf("\n", nl1 + 1);
+    const second = nl2 === -1 ? head.slice(nl1 + 1) : head.slice(nl1 + 1, nl2);
+    return second.startsWith(SHIM_MARKER);
+  } catch {
+    return false;
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // Ignore close failure on a read-only probe.
+    }
+  }
+}
+
+/** Remove any directory containing a task-workspace git PATH shim so core git
+ *  subprocesses always reach real git rather than recursively entering policy. */
+export function stripShimFromPath(pathValue: string): string {
+  return pathValue
+    .split(":")
+    .filter((entry) => !entry || !isShimScript(join(entry, "git")))
+    .join(":");
 }
 
 /** First executable regular file named `git` on PATH that is not a
@@ -52,17 +86,17 @@ export function resolveGitOnPath(
   for (const entry of pathValue.split(":")) {
     if (!entry) continue;
     const base = isAbsolute(entry) ? entry : resolve(cwd, entry);
-    if (excluded) {
-      try {
-        if (realpathSync(base) === excluded) continue;
-      } catch {
-        // Non-existent entries never match; fall through to the stat check.
-      }
-    }
     const candidate = join(base, "git");
     try {
       if (!statSync(candidate).isFile()) continue;
       accessSync(candidate, fsConstants.X_OK);
+      if (excluded) {
+        try {
+          if (realpathSync(base) === excluded) continue;
+        } catch {
+          // Non-existent entries never match; fall through to content check.
+        }
+      }
       if (isShimScript(candidate)) continue;
       return realpathSync(candidate);
     } catch {

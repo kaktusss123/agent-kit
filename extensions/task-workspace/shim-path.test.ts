@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { expect } from "../../tests/support/expect.ts";
-import { resolveGitOnPath } from "./shim-path.ts";
+import { isShimScript, resolveGitOnPath, stripShimFromPath } from "./shim-path.ts";
 
 test("resolveGitOnPath skips the excluded dir even when it is first on PATH", async () => {
   const root = await mkdtemp(join(tmpdir(), "agent-kit-git-path-"));
@@ -123,6 +123,45 @@ test("resolveGitOnPath freezes a relative PATH entry as an absolute real path", 
 
     expect(resolved).toBe(realpathSync(realGit));
     expect(resolved?.startsWith("/")).toBe(true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("isShimScript and stripShimFromPath classify binary git, regular scripts, and shim copies", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agent-kit-shim-probe-"));
+  try {
+    const binDir = join(root, "bin");
+    const shimDir = join(root, "shim");
+    const directMarkerDir = join(root, "direct");
+    await mkdir(binDir);
+    await mkdir(shimDir);
+    await mkdir(directMarkerDir);
+
+    // Binary header (ELF/Mach-O) followed by a marker far past the prefix must not be treated as a shim.
+    const binaryGit = join(binDir, "git");
+    const binaryBuf = Buffer.concat([
+      Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x00, 0x00]),
+      Buffer.alloc(2048, 0),
+      Buffer.from("\n# task-workspace git PATH shim\n"),
+    ]);
+    await writeFile(binaryGit, binaryBuf);
+    await chmod(binaryGit, 0o755);
+
+    const shimGit = join(shimDir, "git");
+    await writeFile(shimGit, "#!/bin/sh\n# task-workspace git PATH shim\nexit 0\n");
+    await chmod(shimGit, 0o755);
+
+    const directGit = join(directMarkerDir, "git");
+    await writeFile(directGit, "# task-workspace git PATH shim\nexit 0\n");
+    await chmod(directGit, 0o755);
+
+    expect(isShimScript(binaryGit)).toBe(false);
+    expect(isShimScript(shimGit)).toBe(true);
+    expect(isShimScript(directGit)).toBe(true);
+    expect(isShimScript(join(root, "missing"))).toBe(false);
+
+    expect(stripShimFromPath(`${shimDir}:${binDir}:${directMarkerDir}`)).toBe(binDir);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

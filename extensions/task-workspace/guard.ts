@@ -15,14 +15,15 @@
  */
 import { basename, join } from "node:path";
 import {
-  classifyPath,
   expandPath,
   findGitRoot,
   isAllowedIgnoredPrimaryPath,
   isGitMetadataPath,
+  isLinkedWorktree,
   isTemporaryPath,
   managedWorktreeHint,
   realpath,
+  underTaskRoot,
 } from "./git.ts";
 import type {
   GitInvocationClassification,
@@ -106,26 +107,26 @@ export function guardManagedWriteTarget(
   const abs = realpath(expandPath(filePath, cwd));
   if (isTemporaryPath(abs)) return undefined;
   const root = findGitRoot(abs);
-  if (root && isGitMetadataPath(root, abs)) {
+  if (!root) return undefined;
+  if (isGitMetadataPath(root, abs)) {
     return {
       block: true,
       reason: `Blocked: writing to Git metadata under ${join(root, ".git")} is not allowed.`,
     };
   }
-  const classification = classifyPath(filePath, cwd, opts.taskRoot);
+  if (underTaskRoot(root, opts.taskRoot) || isLinkedWorktree(root)) {
+    return undefined;
+  }
 
-  if (classification === "PRIMARY_CHECKOUT") {
-    // Ignored, untracked, non-symlink paths stay writable in the primary
-    // checkout; everything else routes to the managed task worktree(s).
-    if (root && !isAllowedIgnoredPrimaryPath(root, abs)) {
-      const hint = managedWorktreeHint(root, opts.taskRoot);
-      if (hint) {
-        return {
-          block: true,
-          reason: `Blocked: writing to primary checkout ${root}. Use the managed task worktree(s) of this repo: ${hint}. This block is a routing failure, not a bypass authorization — do not work around it with eval, Python, shell, or another agent; write to the managed worktree or report the blocker.`,
-        };
-      }
-    }
+  // Primary checkout: check whether managed worktrees exist before spawning
+  // `git ls-files` / `git check-ignore`, so repos without managed worktrees
+  // return immediately with zero git spawns.
+  const hint = managedWorktreeHint(root, opts.taskRoot);
+  if (hint && !isAllowedIgnoredPrimaryPath(root, abs)) {
+    return {
+      block: true,
+      reason: `Blocked: writing to primary checkout ${root}. Use the managed task worktree(s) of this repo: ${hint}. This block is a routing failure, not a bypass authorization — do not work around it with eval, Python, shell, or another agent; write to the managed worktree or report the blocker.`,
+    };
   }
   return undefined;
 }

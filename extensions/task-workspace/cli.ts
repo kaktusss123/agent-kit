@@ -34,58 +34,21 @@
 import { appendFileSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BOOTSTRAP_CONFIG } from "./bootstrap-config.ts";
-import {
-  checkpointCommit,
-  ensureTaskRepo,
-  removeTaskLane,
-  taskStatus,
-  teardownTaskRepo,
-} from "./flows.ts";
-import { buildCurrentTaskProjection, SESSION_SELECTION_ENTRY_TYPE } from "./current.ts";
-import { guardManagedWriteTarget } from "./guard.ts";
-import { isShimScript, resolveGitOnPath } from "./shim-path.ts";
+import { resolveGitOnPath, stripShimFromPath } from "./shim-path.ts";
 import { resolveTaskRoot } from "./task-root.ts";
+
+export { stripShimFromPath } from "./shim-path.ts";
 
 const SHIM_DIR = join(dirname(fileURLToPath(import.meta.url)), "shim");
 const POLICY_PATH = join(SHIM_DIR, "policy.mjs");
+const DISPATCH_SYMBOL = Symbol.for("agent-kit.in-process-task-dispatch");
 
 type Params = Record<string, unknown>;
-type Flow = (params: Params, cwd: string, taskRoot: string) => Promise<Record<string, unknown>>;
 
 /** Version of the read-only `current` answer. Exact match on the consumer side:
  *  an unknown version makes only this projection unavailable, never the
  *  session. For an additive answer keep the version; a changed meaning bumps it. */
 export const CURRENT_CLI_VERSION = 1;
-
-const FLOWS: Record<string, Flow> = {
-  current: async (p, _cwd, taskRoot) => ({
-    // Additive envelope: the projection keeps every existing field and meaning,
-    // and `version` identifies the answer for a foreign read-only consumer.
-    version: CURRENT_CLI_VERSION,
-    ...(await buildCurrentTaskProjection({
-      cwd: p.cwd as string,
-      taskRoot,
-      branchEntries: ((p.selections as { task: string; worktree: string }[] | undefined) ?? []).map((data) => ({
-        type: "custom",
-        customType: SESSION_SELECTION_ENTRY_TYPE,
-        data: { task: data.task, worktree: data.worktree },
-      })),
-    })),
-  }),
-  status: (p, cwd, taskRoot) => taskStatus(p as { path?: string }, cwd, { taskRoot }),
-  ensure: (p, cwd, taskRoot) =>
-    ensureTaskRepo(p as unknown as Parameters<typeof ensureTaskRepo>[0], cwd, {
-      taskRoot,
-      bootstrap: { config: BOOTSTRAP_CONFIG, env: process.env },
-    }),
-  "remove-lane": (p, cwd, taskRoot) =>
-    removeTaskLane(p as unknown as Parameters<typeof removeTaskLane>[0], cwd, { taskRoot }),
-  teardown: (p, cwd, taskRoot) =>
-    teardownTaskRepo(p as unknown as Parameters<typeof teardownTaskRepo>[0], cwd, { taskRoot }),
-  commit: (p, cwd, taskRoot) =>
-    checkpointCommit(p as unknown as Parameters<typeof checkpointCommit>[0], cwd, { taskRoot }),
-};
 
 /** Required string parameters per op: checked before the flow runs, so a
  *  malformed call is a usage error instead of a half-run flow. */
@@ -97,18 +60,6 @@ const REQUIRED: Record<string, string[]> = {
   teardown: ["task"],
   commit: ["repo", "message"],
 };
-
-/** The CLI's own git must be real git: in a guarded Claude Code session the
- *  inherited PATH starts with the shim, and the flows (worktree add on the
- *  source repo, checkpoint commits) would otherwise be routed through the
- *  policy meant for the agent's Bash commands. Same isolation the pi
- *  binding gets by never mutating its own process.env. */
-export function stripShimFromPath(pathValue: string): string {
-  return pathValue
-    .split(":")
-    .filter((entry) => !entry || !isShimScript(join(entry, "git")))
-    .join(":");
-}
 
 function out(value: unknown): void {
   process.stdout.write(JSON.stringify(value) + "\n");
@@ -167,11 +118,18 @@ function hookSessionStart(): number {
 
 /** PreToolUse for file-writing tools: the same write/edit verdict the pi
  *  binding's tool_call interceptor returns, as a Claude Code deny. */
-export function preToolUseDecision(input: Params, taskRoot: string): Params | null {
+export async function preToolUseDecision(input: Params, taskRoot: string): Promise<Params | null> {
   const toolInput = (input.tool_input ?? {}) as Params;
   const target = toolInput.file_path ?? toolInput.notebook_path ?? toolInput.path;
   if (typeof target !== "string" || target === "") return null;
   const cwd = typeof input.cwd === "string" && input.cwd ? input.cwd : process.cwd();
+  const [{ guardManagedWriteTarget }, { setGitExecutable }] = await Promise.all([
+    import("./guard.ts"),
+    import("./git.ts"),
+  ]);
+  const cleanPath = stripShimFromPath(process.env.PATH ?? "");
+  process.env.PATH = cleanPath;
+  setGitExecutable(resolveGitOnPath(cleanPath, cwd, SHIM_DIR));
   const verdict = guardManagedWriteTarget(target, cwd, { taskRoot });
   if (!verdict) return null;
   return {
@@ -183,9 +141,9 @@ export function preToolUseDecision(input: Params, taskRoot: string): Params | nu
   };
 }
 
-function hookPreToolUse(): number {
+async function hookPreToolUse(): Promise<number> {
   try {
-    const decision = preToolUseDecision(JSON.parse(readStdin()) as Params, resolveTaskRoot());
+    const decision = await preToolUseDecision(JSON.parse(readStdin()) as Params, resolveTaskRoot());
     if (decision) out(decision);
   } catch {
     // Fail open.
@@ -193,14 +151,58 @@ function hookPreToolUse(): number {
   return 0;
 }
 
+async function runFlow(op: string, params: Params, cwd: string, taskRoot: string): Promise<Record<string, unknown>> {
+  const { setGitExecutable } = await import("./git.ts");
+  setGitExecutable(resolveGitOnPath(process.env.PATH ?? "", cwd, SHIM_DIR));
+
+  if (op === "current") {
+    const { buildCurrentTaskProjection, SESSION_SELECTION_ENTRY_TYPE } = await import("./current.ts");
+    return {
+      // Additive envelope: the projection keeps every existing field and meaning,
+      // and `version` identifies the answer for a foreign read-only consumer.
+      version: CURRENT_CLI_VERSION,
+      ...(await buildCurrentTaskProjection({
+        cwd: params.cwd as string,
+        taskRoot,
+        branchEntries: ((params.selections as { task: string; worktree: string }[] | undefined) ?? []).map((data) => ({
+          type: "custom",
+          customType: SESSION_SELECTION_ENTRY_TYPE,
+          data: { task: data.task, worktree: data.worktree },
+        })),
+      })),
+    };
+  }
+
+  const flows = await import("./flows.ts");
+  switch (op) {
+    case "status":
+      return flows.taskStatus(params as { path?: string }, cwd, { taskRoot });
+    case "ensure": {
+      const { BOOTSTRAP_CONFIG } = await import("./bootstrap-config.ts");
+      return flows.ensureTaskRepo(params as unknown as Parameters<typeof flows.ensureTaskRepo>[0], cwd, {
+        taskRoot,
+        bootstrap: { config: BOOTSTRAP_CONFIG, env: process.env },
+      });
+    }
+    case "remove-lane":
+      return flows.removeTaskLane(params as unknown as Parameters<typeof flows.removeTaskLane>[0], cwd, { taskRoot });
+    case "teardown":
+      return flows.teardownTaskRepo(params as unknown as Parameters<typeof flows.teardownTaskRepo>[0], cwd, { taskRoot });
+    case "commit":
+      return flows.checkpointCommit(params as unknown as Parameters<typeof flows.checkpointCommit>[0], cwd, { taskRoot });
+    default:
+      throw new Error(`unknown operation '${op}'`);
+  }
+}
+
 export async function main(argv: string[]): Promise<number> {
   const [op, arg, ...extra] = argv;
   if (op === "hook") {
     if (arg === "session-start") return hookSessionStart();
-    if (arg === "pre-tool-use") return hookPreToolUse();
+    if (arg === "pre-tool-use") return await hookPreToolUse();
     return usage(`unknown hook '${arg ?? ""}'`);
   }
-  if (!op || !(op in FLOWS)) return usage(op ? `unknown operation '${op}'` : "missing operation");
+  if (!op || !(op in REQUIRED)) return usage(op ? `unknown operation '${op}'` : "missing operation");
   if (extra.length > 0) return usage("expected a single JSON params argument");
 
   let params: Params = {};
@@ -235,7 +237,7 @@ export async function main(argv: string[]): Promise<number> {
 
   process.env.PATH = stripShimFromPath(process.env.PATH ?? "");
   try {
-    const result = await FLOWS[op]!(params, process.cwd(), resolveTaskRoot());
+    const result = await runFlow(op, params, process.cwd(), resolveTaskRoot());
     out(result);
     return result.status === "error" ? 1 : 0;
   } catch (e) {
@@ -257,6 +259,7 @@ const entryFile = process.argv[1]
       }
     })()
   : "";
-if (import.meta.main || (entryFile !== "" && entryFile === thisFile)) {
+const dispatchedInProcess = Boolean((globalThis as Record<symbol, unknown>)[DISPATCH_SYMBOL]);
+if (!dispatchedInProcess && (import.meta.main || (entryFile !== "" && entryFile === thisFile))) {
   main(process.argv.slice(2)).then((code) => process.exit(code));
 }

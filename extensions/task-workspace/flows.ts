@@ -13,15 +13,17 @@ import { mkdir } from "node:fs/promises";
 import { existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import {
   classifyPath,
+  commonDirFromPointer,
   expandPath,
   findGitRoot,
   getInputRepoFacts,
   getLaneFacts,
   getRepoBranch,
   getRepoCommonDir,
+  getRepoRootSummary,
   getRepoSha,
-  getSourceDirty,
   getUpstream,
+  getWorktreeGitFacts,
   git,
   getWorktreeList,
   isLinkedWorktree,
@@ -35,10 +37,8 @@ import {
   scanTaskWorkspaces,
   taskWorkspacePath,
 } from "./git.ts";
-import { describeOwner, removeDeadOwnerRecord, type OwnerView } from "./owner-lock.ts";
-import { bootstrapWorktreeDependencies } from "./bootstrap.ts";
+import type { OwnerView } from "./owner-lock.ts";
 import type { BootstrapConfig } from "./bootstrap.ts";
-import { isSecretPath } from "./guard.ts";
 import type { BootstrapResult, DirtyState, FactsScope, LinkedWorktreeFact } from "./types.ts";
 
 const DEFERRED_PASS_RESULTS: Record<string, true> = {
@@ -72,11 +72,15 @@ async function withBootstrap<T extends { status: string }>(
   bootstrap?: EnsureBootstrap,
 ): Promise<T & { bootstrap?: BootstrapResult }> {
   if (!bootstrap) return { ...result };
+  const [{ bootstrapWorktreeDependencies }, primaryDir] = await Promise.all([
+    import("./bootstrap.ts"),
+    getRepoCommonDir(worktree),
+  ]);
   return {
     ...result,
     bootstrap: await bootstrapWorktreeDependencies(worktree, bootstrap.config, {
       env: bootstrap.env,
-      primaryDir: await getRepoCommonDir(worktree),
+      primaryDir,
     }),
   };
 }
@@ -103,13 +107,10 @@ export async function taskStatus(
     const root = findGitRoot(abs);
     if (root) {
       repoRoot = root;
-      const [rootBranch, commonDir] = await Promise.all([
-        getRepoBranch(root),
-        getRepoCommonDir(root),
-      ]);
-      branch = rootBranch;
-      isLinked = isLinkedWorktree(root);
-      if (commonDir) factsScope = { commonDir };
+      const summary = await getRepoRootSummary(root);
+      branch = summary.branch;
+      isLinked = summary.isLinked;
+      if (summary.commonDir) factsScope = { commonDir: summary.commonDir };
     }
   }
 
@@ -226,73 +227,50 @@ export async function ensureTaskRepo(
     }
   }
 
+  // Fetch source repo's worktree list once and reuse across steps 3, 4, and 5.
+  const worktrees = await getWorktreeList(sourceRoot);
+  const resolvedTarget = realpath(target);
+  const matchingWorktree = worktrees.find((entry) => realpath(entry.path) === resolvedTarget);
+
   // 3. Check if target exists but is not a worktree of source
   if (existsSync(target)) {
     const gDir = findGitRoot(target);
-    if (gDir) {
-      const wtList = await git(sourceRoot, "worktree", "list", "--porcelain");
-      if (wtList.ok) {
-        const resolvedTarget = realpath(target);
-        const isWorktreeOfSource = wtList.stdout
-          .split("\n")
-          .some(
-            (line) =>
-              line.startsWith("worktree ") &&
-              realpath(line.slice("worktree ".length)) === resolvedTarget,
-          );
-        if (!isWorktreeOfSource) {
-          return {
-            status: "error",
-            message: `Target exists at ${target} but is not a worktree of ${sourceRoot}`,
-          };
-        }
-      }
+    if (gDir && worktrees.length > 0 && !matchingWorktree) {
+      return {
+        status: "error",
+        message: `Target exists at ${target} but is not a worktree of ${sourceRoot}`,
+      };
     }
   }
 
   // 4. Check if target is already managed by source repo
-  const wtList = await git(sourceRoot, "worktree", "list", "--porcelain");
-  if (wtList.ok) {
-    const lines = wtList.stdout.split("\n");
-    let currentPath = "";
-    let currentBranch = "";
-    const resolvedTarget = realpath(target);
-    for (const line of lines) {
-      if (line.startsWith("worktree ")) {
-        if (realpath(currentPath) === resolvedTarget) break;
-        currentPath = line.slice("worktree ".length);
-        currentBranch = "";
-      } else if (line.startsWith("branch ")) {
-        currentBranch = line
-          .slice("branch ".length)
-          .replace("refs/heads/", "");
-      }
+  if (matchingWorktree) {
+    const currentBranch = matchingWorktree.branch ?? "";
+    if (currentBranch === params.branch) {
+      const [inputRepo, headSha, upstream] = await Promise.all([
+        getInputRepoFacts(sourceAbs, sourceRoot, cwd, opts.taskRoot),
+        getRepoSha(target),
+        getUpstream(sourceRoot, params.branch),
+      ]);
+      return await withBootstrap({
+        status: "reused",
+        task: identity,
+        worktree: target,
+        kind: params.slot ? "lane" : "canonical",
+        slot: params.slot ?? null,
+        branch: params.branch,
+        branchSource: "local",
+        upstream,
+        base: null,
+        inputRepo,
+        headSha,
+        ...(olderLayout ? { layout: olderLayout } : {}),
+      }, target, opts.bootstrap);
     }
-    if (realpath(currentPath) === resolvedTarget) {
-      if (currentBranch === params.branch) {
-        const inputRepo = await getInputRepoFacts(sourceAbs, sourceRoot, cwd, opts.taskRoot);
-        const headSha = await getRepoSha(target);
-        const upstream = await getUpstream(sourceRoot, params.branch);
-        return await withBootstrap({
-          status: "reused",
-          task: identity,
-          worktree: target,
-          kind: params.slot ? "lane" : "canonical",
-          slot: params.slot ?? null,
-          branch: params.branch,
-          branchSource: "local",
-          upstream,
-          base: null,
-          inputRepo,
-          headSha,
-          ...(olderLayout ? { layout: olderLayout } : {}),
-        }, target, opts.bootstrap);
-      }
-      return {
-        status: "error",
-        message: `Worktree exists at ${target} but on branch ${currentBranch}, not ${params.branch}`,
-      };
-    }
+    return {
+      status: "error",
+      message: `Worktree exists at ${target} but on branch ${currentBranch}, not ${params.branch}`,
+    };
   }
 
   // 5. A local task branch needs no remote selection or network access.
@@ -304,33 +282,14 @@ export async function ensureTaskRepo(
   );
   if (localRef.ok) {
     // Local branch exists — check if it's checked out elsewhere
-    const allWt = await git(sourceRoot, "worktree", "list", "--porcelain");
-    if (allWt.ok) {
-      const wtLines = allWt.stdout.split("\n");
-      let wtPath = "";
-      let wtBranch = "";
-      for (const line of wtLines) {
-        if (line.startsWith("worktree ")) {
-          if (wtBranch === params.branch && realpath(wtPath) !== realpath(target)) {
-            return {
-              status: "branch_in_use",
-              worktree: wtPath,
-            };
-          }
-          wtPath = line.slice("worktree ".length);
-          wtBranch = "";
-        } else if (line.startsWith("branch ")) {
-          wtBranch = line
-            .slice("branch ".length)
-            .replace("refs/heads/", "");
-        }
-      }
-      if (wtBranch === params.branch && realpath(wtPath) !== realpath(target)) {
-        return {
-          status: "branch_in_use",
-          worktree: wtPath,
-        };
-      }
+    const inUseElsewhere = worktrees.find(
+      (entry) => entry.branch === params.branch && realpath(entry.path) !== resolvedTarget,
+    );
+    if (inUseElsewhere) {
+      return {
+        status: "branch_in_use",
+        worktree: inUseElsewhere.path,
+      };
     }
 
     // Branch is free — create worktree
@@ -348,9 +307,11 @@ export async function ensureTaskRepo(
         message: `Failed to create worktree: ${add.stderr}`,
       };
     }
-    const inputRepo = await getInputRepoFacts(sourceAbs, sourceRoot, cwd, opts.taskRoot);
-    const headSha = await getRepoSha(target);
-    const upstream = await getUpstream(sourceRoot, params.branch);
+    const [inputRepo, headSha, upstream] = await Promise.all([
+      getInputRepoFacts(sourceAbs, sourceRoot, cwd, opts.taskRoot),
+      getRepoSha(target),
+      getUpstream(sourceRoot, params.branch),
+    ]);
     return await withBootstrap({
       status: "attached",
       task: identity,
@@ -478,8 +439,10 @@ export async function ensureTaskRepo(
             message: `Failed to create worktree from remote: ${add.stderr}`,
           };
         }
-        const inputRepo = await getInputRepoFacts(sourceAbs, sourceRoot, cwd, opts.taskRoot);
-        const headSha = await getRepoSha(target);
+        const [inputRepo, headSha] = await Promise.all([
+          getInputRepoFacts(sourceAbs, sourceRoot, cwd, opts.taskRoot),
+          getRepoSha(target),
+        ]);
         return await withBootstrap({
           status: "created_from_remote",
           task: identity,
@@ -590,8 +553,10 @@ export async function ensureTaskRepo(
       message: `Failed to create worktree with branch: ${add.stderr}`,
     };
   }
-  const inputRepo = await getInputRepoFacts(sourceAbs, sourceRoot, cwd, opts.taskRoot);
-  const headSha = await getRepoSha(target);
+  const [inputRepo, headSha] = await Promise.all([
+    getInputRepoFacts(sourceAbs, sourceRoot, cwd, opts.taskRoot),
+    getRepoSha(target),
+  ]);
   return await withBootstrap({
     status: "created",
     task: identity,
@@ -717,6 +682,7 @@ export async function removeTaskLane(
   // Ownership guard (mirrors the teardown guard): a lane whose worktree is
   // held by a live (or unverifiable) cross-process owner is never removed
   // from under that owner. A provably-dead record is not a blocker.
+  const { describeOwner } = await import("./owner-lock.ts");
   const laneOwner = describeOwner(opts.taskRoot, target);
   if (laneOwner.state === "owned" || laneOwner.state === "unknown" || laneOwner.state === "foreign_host") {
     return {
@@ -799,42 +765,53 @@ async function collectTeardownFacts(
   const unexpected: string[] = [];
   const nestedRepos: string[] = [];
   const badCommon: string[] = [];
+  const linkedCandidates: { name: string; path: string; gitContent: string }[] = [];
   for (const entry of readdirSync(workspace, { withFileTypes: true })) {
     const child = join(workspace, entry.name);
     if (!entry.isDirectory()) {
       artifacts.push(entry.name);
       continue;
     }
-    let linked = false;
+    let gitContent = "";
     try {
-      linked = readFileSync(join(child, ".git"), "utf-8").startsWith("gitdir:");
+      gitContent = readFileSync(join(child, ".git"), "utf-8");
     } catch {
-      linked = false;
+      gitContent = "";
     }
-    if (!linked) {
+    if (!gitContent.startsWith("gitdir:")) {
       if (existsSync(join(child, ".git"))) nestedRepos.push(entry.name);
       else unexpected.push(entry.name);
       continue;
     }
-    const branch = await getRepoBranch(child);
-    const commonDir = await getRepoCommonDir(child);
-    if (!branch || !commonDir) {
-      unexpected.push(entry.name);
+    linkedCandidates.push({ name: entry.name, path: child, gitContent });
+  }
+
+  const inspected = await Promise.all(
+    linkedCandidates.map(async ({ name, path: child, gitContent }) => {
+      const commonDir = commonDirFromPointer(child, gitContent) ?? (await getRepoCommonDir(child));
+      const facts = await getWorktreeGitFacts(child);
+      return { name, path: child, commonDir, facts };
+    }),
+  );
+
+  for (const { name, path: child, commonDir, facts } of inspected) {
+    if (!facts.branch || !commonDir) {
+      unexpected.push(name);
       continue;
     }
     if (commonDir === workspace || commonDir.startsWith(workspace + "/")) {
-      badCommon.push(entry.name);
+      badCommon.push(name);
       continue;
     }
     const group = groups.get(commonDir) ?? { commonDir, worktrees: [] };
     group.worktrees.push({
-      name: entry.name,
+      name,
       path: child,
-      branch,
-      headSha: await getRepoSha(child),
-      upstream: await getUpstream(child, branch),
+      branch: facts.branch,
+      headSha: facts.headSha,
+      upstream: facts.upstream,
       commonDir,
-      dirty: await getSourceDirty(child),
+      dirty: facts.dirty,
     });
     groups.set(commonDir, group);
   }
@@ -912,6 +889,7 @@ export async function teardownTaskRepo(
   // process owner is never removed from under that owner. A record whose
   // processes are provably dead is not a blocker; it is cleaned up after the
   // removal (see step 6).
+  const { describeOwner, removeDeadOwnerRecord } = await import("./owner-lock.ts");
   const ownedWorktrees: { name: string; path: string; owner: OwnerView }[] = [];
   for (const w of allWorktrees) {
     const owner = describeOwner(taskRoot, realpath(w.path));
@@ -1177,6 +1155,7 @@ export async function checkpointCommit(
   }
 
   // 3. Secret check
+  const { isSecretPath } = await import("./guard.ts");
   const secrets: string[] = [];
   for (const p of resolvedPaths) {
     if (isSecretPath(p)) secrets.push(p);
@@ -1316,10 +1295,12 @@ export async function checkpointCommit(
 
   // 8. Verify: scope postcondition first, then the worktree state.
   const log = await git(repoRoot, "log", "-1", "--format=%H");
-  const scopeResult = await commitScopeResult(repoRoot, log.stdout, relPaths);
+  const [scopeResult, status, branch] = await Promise.all([
+    commitScopeResult(repoRoot, log.stdout, relPaths),
+    git(repoRoot, "status", "--porcelain"),
+    getRepoBranch(repoRoot),
+  ]);
   if (scopeResult) return scopeResult;
-  const status = await git(repoRoot, "status", "--porcelain");
-  const branch = await getRepoBranch(repoRoot);
   const remainingDirty = status.ok
     ? status.stdout
       ? status.stdout.split("\n")

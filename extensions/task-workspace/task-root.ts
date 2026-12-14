@@ -23,7 +23,7 @@
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { realpath } from "./git.ts";
+import { realpath } from "./realpath.ts";
 
 type Env = Record<string, string | undefined>;
 

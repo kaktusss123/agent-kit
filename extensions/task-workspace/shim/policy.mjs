@@ -24,8 +24,8 @@
  * environment, placed there by the extension's bash spawnHook.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
   classifyInvocationTokens,
   splitGitGlobalArgs,
@@ -111,13 +111,52 @@ function underTaskRoot(p, taskRoot) {
   return taskRoot !== "" && (p.startsWith(taskRoot + "/") || p === taskRoot);
 }
 
+function formatManagedHint(managed) {
+  if (managed.length === 0) return null;
+  if (managed.length === 1) return managed[0];
+  const shown = managed.slice(0, 8).join("\n  ");
+  return `\n  ${shown}${managed.length > 8 ? `\n  … (${managed.length} managed worktrees total)` : ""}`;
+}
+
+function managedWorktreesFromAdminDir(root, taskRoot) {
+  const worktreesDir = join(root, ".git", "worktrees");
+  let entries;
+  try {
+    entries = readdirSync(worktreesDir);
+  } catch (error) {
+    if (error && error.code === "ENOENT") return [];
+    return null;
+  }
+  if (entries.length === 0) return [];
+  entries.sort();
+  const managed = [];
+  for (const entry of entries) {
+    const entryDir = join(worktreesDir, entry);
+    let raw;
+    try {
+      raw = readFileSync(join(entryDir, "gitdir"), "utf8");
+    } catch {
+      return null;
+    }
+    const target = raw.replace(/[\r\n]+$/, "");
+    if (!target || target.includes("\n")) return null;
+    const gitFile = isAbsolute(target) ? target : resolve(entryDir, target);
+    if (!gitFile.endsWith("/.git")) return null;
+    const wt = realpathSafe(gitFile.slice(0, -"/.git".length));
+    if (underTaskRoot(wt, taskRoot)) managed.push(wt);
+  }
+  return managed;
+}
+
 /** Managed worktrees of the SAME repository (scanning approach reused from
  *  the core's managedWorktreeHint): all of them when several exist, none
  *  invented when there are none. */
-function managedWorktreeHint(root, taskRoot) {
+function managedWorktreeHint(root, taskRoot, realGit) {
+  const direct = managedWorktreesFromAdminDir(root, taskRoot);
+  if (direct !== null) return formatManagedHint(direct);
   let proc;
   try {
-    proc = spawnSync("git", ["-C", root, "worktree", "list", "--porcelain"], {
+    proc = spawnSync(realGit || "git", ["-C", root, "worktree", "list", "--porcelain"], {
       encoding: "utf8",
     });
   } catch {
@@ -130,10 +169,7 @@ function managedWorktreeHint(root, taskRoot) {
     const wt = line.slice("worktree ".length);
     if (underTaskRoot(wt, taskRoot)) managed.push(wt);
   }
-  if (managed.length === 0) return null;
-  if (managed.length === 1) return managed[0];
-  const shown = managed.slice(0, 8).join("\n  ");
-  return `\n  ${shown}${managed.length > 8 ? `\n  … (${managed.length} managed worktrees total)` : ""}`;
+  return formatManagedHint(managed);
 }
 
 /** Real git `-C` semantics: start at the real cwd; every `-C <path>` is
@@ -184,7 +220,7 @@ export function decidePolicy({ cwd, argv, env, taskRoot }) {
     if (!root) return allow(); // not inside a repository
     if (underTaskRoot(realpathSafe(root), taskRoot)) return allow(); // managed
     if (isLinkedWorktree(root)) return allow(); // another linked worktree
-    const hint = managedWorktreeHint(root, taskRoot);
+    const hint = managedWorktreeHint(root, taskRoot, env.AGENT_KIT_REAL_GIT);
     if (!hint) return allow(); // primary checkout without managed worktrees
     return block(
       `Blocked: mutating git command on primary checkout ${root}. Use the managed task worktree(s) of this repo: ${hint}. This block is a routing failure, not a bypass authorization — do not work around it with eval, Python, shell, or another agent; run the command in the managed worktree or report the blocker.`,

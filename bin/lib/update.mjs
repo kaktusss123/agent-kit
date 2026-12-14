@@ -9,10 +9,10 @@
 
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
-import { die, msg, runChild } from "./io.mjs";
+import { die, msg, resolveGitBinary, runChild } from "./io.mjs";
 
 function git(repo, args) {
-	const result = spawnSync("git", ["-C", repo, ...args], {
+	const result = spawnSync(resolveGitBinary(), ["-C", repo, ...args], {
 		encoding: "utf8",
 		stdio: ["ignore", "pipe", "pipe"],
 	});
@@ -37,7 +37,7 @@ export async function update(repo, profile) {
 	if (!upstream) die(`update: branch '${branch}' has no upstream; nothing to pull`);
 
 	msg(`Updating ${repo} (${branch} from ${upstream}):`);
-	const pull = spawnSync("git", ["-C", repo, "pull", "--ff-only"], { stdio: "inherit" });
+	const pull = spawnSync(resolveGitBinary(), ["-C", repo, "pull", "--ff-only"], { stdio: "inherit" });
 	if (pull.error) die(`update: cannot run git: ${pull.error.message}`);
 	if (pull.status !== 0) {
 		die(

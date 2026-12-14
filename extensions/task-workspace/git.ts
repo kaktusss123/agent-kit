@@ -5,7 +5,8 @@
  * the task workspace root receives it explicitly; no host-specific default
  * or environment lookup lives here.
  */
-import { join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import { createHash } from "node:crypto";
 import {
   decodeTaskWorkspaceName,
   encodeTaskWorkspaceName,
@@ -13,11 +14,12 @@ import {
   percentTaskWorkspaceName,
   taskWorkspaceLayout,
 } from "./workspace-path.ts";
-import { describeOwner, type OwnerView } from "./owner-lock.ts";
+import type { OwnerView } from "./owner-lock.ts";
+import { realpath } from "./realpath.ts";
 import { homedir } from "node:os";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdir, readdir } from "node:fs/promises";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { mkdir, readdir, readFile, realpath as realpathAsync, stat as statAsync } from "node:fs/promises";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import type { Readable } from "node:stream";
 import type {
   DirtyState,
@@ -28,6 +30,20 @@ import type {
   PathClassification,
   WorktreeGitFacts,
 } from "./types.ts";
+
+export { realpath } from "./realpath.ts";
+
+/** Resolved git executable path injected by host bindings (keeps this core
+ *  module env-free while avoiding macOS libuv PATH-lookup serialization). */
+let configuredGitExecutable = "git";
+
+export function setGitExecutable(executable: string | null | undefined): void {
+  configuredGitExecutable = executable && executable.trim() ? executable : "git";
+}
+
+export function getGitExecutable(): string {
+  return configuredGitExecutable;
+}
 
 function streamText(stream: Readable): Promise<string> {
   const { promise, resolve, reject } = Promise.withResolvers<string>();
@@ -44,7 +60,7 @@ export async function git(
   cwd: string,
   ...args: string[]
 ): Promise<{ ok: boolean; stdout: string; stderr: string }> {
-  const proc = spawn("git", ["-C", cwd, ...args], {
+  const proc = spawn(configuredGitExecutable, ["-C", cwd, ...args], {
     stdio: ["ignore", "pipe", "pipe"],
   });
   const exited = Promise.withResolvers<number>();
@@ -64,28 +80,6 @@ export function expandPath(p: string, cwd: string): string {
   if (p.startsWith("~")) return join(homedir(), p.slice(1));
   if (!p.startsWith("/")) return join(cwd, p);
   return p;
-}
-
-
-export function realpath(p: string): string {
-  try {
-    return realpathSync(p);
-  } catch {
-    // Path doesn't exist yet — walk up to first existing parent and rejoin
-    const parts = p.split("/");
-    let existing = "";
-    for (const part of parts) {
-      if (!part) { existing = "/"; continue; }
-      const candidate = existing + part;
-      try {
-        existing = realpathSync(candidate);
-      } catch {
-        existing = candidate;
-      }
-      existing += "/";
-    }
-    return existing.length > 1 ? existing.slice(0, -1) : "/";
-  }
 }
 
 
@@ -151,7 +145,7 @@ function literalPathspec(root: string, target: string): string {
 
 function isTrackedPath(root: string, target: string): boolean {
   const proc = spawnSync(
-    "git",
+    configuredGitExecutable,
     [
       "--literal-pathspecs",
       "-C",
@@ -168,7 +162,7 @@ function isTrackedPath(root: string, target: string): boolean {
 
 function isGitIgnoredPath(root: string, target: string): boolean {
   const proc = spawnSync(
-    "git",
+    configuredGitExecutable,
     ["-C", root, "check-ignore", "--quiet", "--no-index", "--", literalPathspec(root, target)],
     { encoding: "utf8" },
   );
@@ -180,8 +174,8 @@ function isGitIgnoredPath(root: string, target: string): boolean {
 export function isAllowedIgnoredPrimaryPath(root: string, target: string): boolean {
   if (isGitMetadataPath(root, target)) return false;
   if (hasSymlinkComponent(root, target)) return false;
-  if (isTrackedPath(root, target)) return false;
-  return isGitIgnoredPath(root, target);
+  if (!isGitIgnoredPath(root, target)) return false;
+  return !isTrackedPath(root, target);
 }
 
 
@@ -299,6 +293,7 @@ export function parseDirtyStatus(stdout: string): DirtyState {
 export async function getWorktreeGitFacts(worktree: string): Promise<WorktreeGitFacts> {
   const r = await git(
     worktree,
+    "--no-optional-locks",
     "status",
     "--porcelain=v2",
     "--branch",
@@ -340,13 +335,14 @@ export async function getInputRepoFacts(
   cwd: string,
   taskRoot: string,
 ): Promise<InputRepoFacts> {
+  const facts = await getWorktreeGitFacts(gitRoot);
   return {
     inputPath,
     gitRoot,
     classification: classifyPath(inputPath, cwd, taskRoot),
-    branch: await getRepoBranch(gitRoot),
-    headSha: await getRepoSha(gitRoot),
-    dirty: await getSourceDirty(gitRoot),
+    branch: facts.branch,
+    headSha: facts.headSha,
+    dirty: facts.dirty,
   };
 }
 
@@ -456,6 +452,172 @@ function pointerValue(content: string): string {
   return content.replace(/[\r\n]+$/, "");
 }
 
+type PointerCommonDirResult =
+  | { status: "ok"; commonDir: string }
+  | { status: "inaccessible" }
+  | { status: "fallback" };
+
+const DEFINITIVE_POINTER_ERRORS = new Set(["ENOENT", "ENOTDIR", "EPERM", "EACCES"]);
+
+function cachedRealpath(target: string, cache?: Map<string, Promise<string>>): Promise<string> {
+  if (!cache) return realpathAsync(target);
+  let pending = cache.get(target);
+  if (!pending) {
+    pending = realpathAsync(target);
+    // Avoid caching unhandled rejections as noisy globals; callers handle rejection.
+    pending.catch(() => {});
+    cache.set(target, pending);
+  }
+  return pending;
+}
+
+async function resolveCommonDirFromPointerAsync(
+  worktree: string,
+  gitFileContent: string,
+  realpathCache?: Map<string, Promise<string>>,
+): Promise<PointerCommonDirResult> {
+  const pointer = pointerValue(gitFileContent);
+  if (!pointer.startsWith("gitdir: ")) return { status: "fallback" };
+  const target = pointer.slice("gitdir: ".length);
+  if (!target || target.includes("\n")) return { status: "fallback" };
+  try {
+    const gitdir = isAbsolute(target)
+      ? target
+      : resolve(await cachedRealpath(worktree, realpathCache), target);
+    const realGitdir = await cachedRealpath(gitdir, realpathCache);
+    const [headRes, commondirRes] = await Promise.all([
+      statAsync(join(realGitdir, "HEAD")).then(
+        () => ({ ok: true as const }),
+        (error) => ({ ok: false as const, code: (error as NodeJS.ErrnoException).code }),
+      ),
+      readFile(join(realGitdir, "commondir"), "utf-8").then(
+        (text) => ({ ok: true as const, value: pointerValue(text) }),
+        (error) => ({ ok: false as const, code: (error as NodeJS.ErrnoException).code }),
+      ),
+    ]);
+    if (!headRes.ok) {
+      return headRes.code && DEFINITIVE_POINTER_ERRORS.has(headRes.code)
+        ? { status: "inaccessible" }
+        : { status: "fallback" };
+    }
+    let common = realGitdir;
+    if (commondirRes.ok) {
+      if (!commondirRes.value || commondirRes.value.includes("\n")) return { status: "fallback" };
+      common = resolve(realGitdir, commondirRes.value);
+    } else if (commondirRes.code !== "ENOENT") {
+      return commondirRes.code && DEFINITIVE_POINTER_ERRORS.has(commondirRes.code)
+        ? { status: "inaccessible" }
+        : { status: "fallback" };
+    }
+    return { status: "ok", commonDir: await cachedRealpath(common, realpathCache) };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code && DEFINITIVE_POINTER_ERRORS.has(code)
+      ? { status: "inaccessible" }
+      : { status: "fallback" };
+  }
+}
+
+/** Fast branch + commonDir lookup for a repository root directly from `.git`
+ *  metadata, falling back to spawning git only for unusual layouts. */
+export async function getRepoRootSummary(
+  repoRoot: string,
+): Promise<{ branch: string; commonDir: string | null; isLinked: boolean }> {
+  const dotGit = join(repoRoot, ".git");
+  try {
+    const st = await statAsync(dotGit);
+    if (st.isDirectory()) {
+      const [commonDir, headRaw] = await Promise.all([
+        realpathAsync(dotGit),
+        readFile(join(dotGit, "HEAD"), "utf-8").catch(() => null),
+      ]);
+      const branch = headRaw !== null ? parseHeadBranch(headRaw) : null;
+      return {
+        branch: branch ?? (await getRepoBranch(repoRoot)),
+        commonDir,
+        isLinked: false,
+      };
+    }
+    if (st.isFile()) {
+      const gitContent = await readFile(dotGit, "utf-8");
+      if (gitContent.startsWith("gitdir:")) {
+        const pointer = pointerValue(gitContent);
+        const target = pointer.slice("gitdir: ".length);
+        if (target && !target.includes("\n")) {
+          const gitdir = isAbsolute(target) ? target : resolve(await realpathAsync(repoRoot), target);
+          const realGitdir = await realpathAsync(gitdir);
+          const [ptr, headRaw] = await Promise.all([
+            resolveCommonDirFromPointerAsync(repoRoot, gitContent),
+            readFile(join(realGitdir, "HEAD"), "utf-8").catch(() => null),
+          ]);
+          const branch = headRaw !== null ? parseHeadBranch(headRaw) : null;
+          return {
+            branch: branch ?? (await getRepoBranch(repoRoot)),
+            commonDir: ptr.status === "ok" ? ptr.commonDir : await getRepoCommonDir(repoRoot),
+            isLinked: true,
+          };
+        }
+      }
+    }
+  } catch {
+    // Fall through to git CLI fallback.
+  }
+  const [branch, commonDir] = await Promise.all([
+    getRepoBranch(repoRoot),
+    getRepoCommonDir(repoRoot),
+  ]);
+  return { branch, commonDir, isLinked: isLinkedWorktree(repoRoot) };
+}
+
+function parseHeadBranch(raw: string): string | null {
+  const line = pointerValue(raw);
+  if (line.startsWith("ref: refs/heads/")) return line.slice("ref: refs/heads/".length);
+  if (/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(line)) return "";
+  return null;
+}
+
+function resolveCommonDirFromPointer(worktree: string, gitFileContent: string): PointerCommonDirResult {
+  const pointer = pointerValue(gitFileContent);
+  if (!pointer.startsWith("gitdir: ")) return { status: "fallback" };
+  const target = pointer.slice("gitdir: ".length);
+  if (!target || target.includes("\n")) return { status: "fallback" };
+  try {
+    // Skip realpathSync(worktree) when the pointer is already absolute (the common case).
+    const gitdir = isAbsolute(target) ? target : resolve(realpathSync(worktree), target);
+    const realGitdir = realpathSync(gitdir);
+    try {
+      statSync(join(realGitdir, "HEAD"));
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      return code && DEFINITIVE_POINTER_ERRORS.has(code)
+        ? { status: "inaccessible" }
+        : { status: "fallback" };
+    }
+    let common = realGitdir;
+    let commondir: string | null = null;
+    try {
+      commondir = pointerValue(readFileSync(join(realGitdir, "commondir"), "utf-8"));
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT") {
+        return code && DEFINITIVE_POINTER_ERRORS.has(code)
+          ? { status: "inaccessible" }
+          : { status: "fallback" };
+      }
+    }
+    if (commondir !== null) {
+      if (!commondir || commondir.includes("\n")) return { status: "fallback" };
+      common = resolve(realGitdir, commondir);
+    }
+    return { status: "ok", commonDir: realpathSync(common) };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code && DEFINITIVE_POINTER_ERRORS.has(code)
+      ? { status: "inaccessible" }
+      : { status: "fallback" };
+  }
+}
+
 /**
  * Realpath common Git dir of a linked worktree, read from its pointer files
  * the way Git resolves them, without spawning git: `<worktree>/.git` holds
@@ -465,29 +627,8 @@ function pointerValue(content: string): string {
  * so the caller can fall back to asking Git.
  */
 export function commonDirFromPointer(worktree: string, gitFileContent: string): string | null {
-  const pointer = pointerValue(gitFileContent);
-  if (!pointer.startsWith("gitdir: ")) return null;
-  const target = pointer.slice("gitdir: ".length);
-  if (!target || target.includes("\n")) return null;
-  try {
-    const gitdir = resolve(realpathSync(worktree), target);
-    const realGitdir = realpathSync(gitdir);
-    if (!existsSync(join(realGitdir, "HEAD"))) return null;
-    let common = realGitdir;
-    let commondir: string | null = null;
-    try {
-      commondir = pointerValue(readFileSync(join(realGitdir, "commondir"), "utf-8"));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
-    }
-    if (commondir !== null) {
-      if (!commondir || commondir.includes("\n")) return null;
-      common = resolve(realGitdir, commondir);
-    }
-    return realpathSync(common);
-  } catch {
-    return null;
-  }
+  const res = resolveCommonDirFromPointer(worktree, gitFileContent);
+  return res.status === "ok" ? res.commonDir : null;
 }
 
 export function parseLaneName(name: string): { repo: string; slot: string } | null {
@@ -537,6 +678,83 @@ export async function getLaneFacts(
 
 
 
+interface DiscoveredWorktree {
+  name: string;
+  path: string;
+  commonDir: string | null;
+  inaccessible: boolean;
+}
+
+async function discoverWorkspaceContents(
+  wsPath: string,
+  options: {
+    strict?: boolean;
+    collectArtifacts?: boolean;
+    realpathCache?: Map<string, Promise<string>>;
+  } = {},
+): Promise<{ linked: DiscoveredWorktree[]; artifacts: string[] }> {
+  let entries;
+  try {
+    entries = await readdir(wsPath, { withFileTypes: true });
+  } catch (error) {
+    if (!options.strict || (error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { linked: [], artifacts: [] };
+    }
+    throw error;
+  }
+
+  const artifacts: string[] = [];
+  if (options.collectArtifacts) {
+    for (const entry of entries) {
+      const name = entry.name;
+      if (name.endsWith(".md") || name.endsWith(".json") || name.endsWith(".txt")) {
+        artifacts.push(name);
+      }
+    }
+  }
+
+  const candidates = entries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink());
+  const resolved = await Promise.all(
+    candidates.map(async (entry): Promise<DiscoveredWorktree | null> => {
+      const subPath = join(wsPath, entry.name);
+      let gitContent: string;
+      try {
+        gitContent = await readFile(join(subPath, ".git"), "utf-8");
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (!options.strict || code === "ENOENT" || code === "ENOTDIR") return null;
+        throw error;
+      }
+      if (!gitContent.startsWith("gitdir:")) return null;
+      try {
+        const ptr = await resolveCommonDirFromPointerAsync(subPath, gitContent, options.realpathCache);
+        if (ptr.status === "ok") {
+          return { name: entry.name, path: subPath, commonDir: ptr.commonDir, inaccessible: false };
+        }
+        if (ptr.status === "inaccessible") {
+          // A gitdir failing with EPERM/EACCES/ENOENT cannot succeed in a child git either.
+          return { name: entry.name, path: subPath, commonDir: null, inaccessible: true };
+        }
+        return {
+          name: entry.name,
+          path: subPath,
+          commonDir: await getRepoCommonDir(subPath),
+          inaccessible: false,
+        };
+      } catch (error) {
+        if (options.strict) throw error;
+        return null;
+      }
+    }),
+  );
+
+  const linked: DiscoveredWorktree[] = [];
+  for (const item of resolved) {
+    if (item) linked.push(item);
+  }
+  return { linked, artifacts };
+}
+
 /** Linked worktrees directly inside one workspace directory: entries whose
  *  `.git` is a gitdir pointer file, with their resolved common dir. The
  *  single repo-set definition shared by the global catalog scan
@@ -546,44 +764,34 @@ export async function linkedWorktreeFacts(
   wsPath: string,
   options: { strict?: boolean } = {},
 ): Promise<{ name: string; path: string; commonDir: string | null }[]> {
-  let subEntries: string[];
-  try {
-    subEntries = await readdir(wsPath);
-  } catch (error) {
-    if (!options.strict || (error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
-  }
-  const facts: { name: string; path: string; commonDir: string | null }[] = [];
-  for (const sub of subEntries) {
-    const subPath = join(wsPath, sub);
-    let gitContent: string;
-    try {
-      gitContent = readFileSync(join(subPath, ".git"), "utf-8");
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (!options.strict || code === "ENOENT" || code === "ENOTDIR") continue;
-      throw error;
-    }
-    if (!gitContent.startsWith("gitdir:")) continue;
-    try {
-      facts.push({
-        name: sub,
-        path: subPath,
-        commonDir:
-          commonDirFromPointer(subPath, gitContent) ?? (await getRepoCommonDir(subPath)),
-      });
-    } catch (error) {
-      if (options.strict) throw error;
-    }
-  }
-  return facts;
+  const { linked } = await discoverWorkspaceContents(wsPath, options);
+  return linked.map(({ name, path, commonDir }) => ({ name, path, commonDir }));
 }
 
-/** Ownership view of one worktree; an unreadable record never hides the rest
- *  of the scan (it degrades to `unknown`). */
-function scanOwner(taskRoot: string, workspace: string): OwnerView {
+const OWNER_DIR_NAME = ".owners";
+
+function fastOwnerRecordName(workspace: string): string {
+  return `${createHash("sha256").update(workspace).digest("hex").slice(0, 32)}.json`;
+}
+
+/** Ownership view of one worktree; skips loading owner-lock and per-worktree
+ *  fs reads when `<taskRoot>/.owners` was read cleanly and has no matching file. */
+function scanOwnerFast(
+  taskRoot: string,
+  workspace: string,
+  existingOwnerFiles: ReadonlySet<string> | null,
+  describeOwnerFn: ((tr: string, ws: string) => OwnerView) | null,
+): OwnerView {
+  const fileName = fastOwnerRecordName(workspace);
+  const recordPath = join(taskRoot, OWNER_DIR_NAME, fileName);
+  if (existingOwnerFiles !== null && !existingOwnerFiles.has(fileName)) {
+    return { state: "free", workspace, recordPath };
+  }
+  if (!describeOwnerFn) {
+    return { state: "unknown", workspace, recordPath, problem: "owner inspection unavailable" };
+  }
   try {
-    return describeOwner(taskRoot, workspace);
+    return describeOwnerFn(taskRoot, workspace);
   } catch (error) {
     return {
       state: "unknown",
@@ -611,9 +819,35 @@ export interface ScannedTaskWorkspace {
   artifacts: string[];
 }
 
-/** Concurrent worktree probes in one scan. Each probe is one git process;
- *  a small fixed bound overlaps spawn latency without flooding the host. */
-const SCAN_CONCURRENCY = 8;
+/** Concurrent worktree probes in one scan. Each probe is one single-threaded
+ *  read-only git status process; 12 overlaps spawn/I/O without APFS thrashing. */
+const SCAN_CONCURRENCY = 12;
+const DISCOVER_CONCURRENCY = 16;
+
+const EMPTY_WORKTREE_FACTS: WorktreeGitFacts = {
+  branch: "",
+  headSha: "",
+  upstream: null,
+  dirty: { staged: [], unstaged: [] },
+};
+
+/** Bounded async concurrency pool for pipelined worktree probes. */
+function createLimiter(limit: number) {
+  let active = 0;
+  const queue: (() => void)[] = [];
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (active >= limit) {
+      await new Promise<void>((resolveSlot) => queue.push(resolveSlot));
+    }
+    active++;
+    try {
+      return await fn();
+    } finally {
+      active--;
+      queue.shift()?.();
+    }
+  };
+}
 
 /** `fn` over `items` with at most `limit` in flight; results keep input order. */
 async function mapConcurrent<T, R>(
@@ -645,35 +879,77 @@ export async function scanTaskWorkspaces(
   options: { factsScope?: FactsScope } = {},
 ): Promise<ScannedTaskWorkspace[]> {
   const scope = options.factsScope ?? "all";
-  let entries: string[];
+  let entries;
   try {
-    entries = await readdir(taskRoot);
+    entries = await readdir(taskRoot, { withFileTypes: true });
   } catch {
     return [];
   }
 
-  const listed: { entry: string; wsPath: string; linked: Map<string, LinkedWorktreeFact> }[] = [];
-  for (const entry of entries) {
-    const wsPath = join(taskRoot, entry);
-    const linkedList = await linkedWorktreeFacts(wsPath);
-    if (linkedList.length === 0) continue;
-    listed.push({
-      entry,
-      wsPath,
-      linked: new Map(linkedList.map((f) => [f.name, { path: f.path, commonDir: f.commonDir }])),
-    });
-  }
-
-  const inScope = (worktree: LinkedWorktreeFact): boolean =>
-    scope === "all" || worktree.commonDir === scope.commonDir;
-  const probed = listed.flatMap(({ linked }) =>
-    [...linked.values()].filter(inScope).map((worktree) => worktree.path),
+  // Read .owners directory once instead of per-worktree ENOENT probes; only
+  // load owner-lock when records exist or .owners failed with a non-ENOENT error.
+  const ownersDirPromise = readdir(join(taskRoot, OWNER_DIR_NAME)).then(
+    (files): ReadonlySet<string> | null => new Set(files.filter((f) => f.endsWith(".json"))),
+    (err): ReadonlySet<string> | null =>
+      (err as NodeJS.ErrnoException)?.code === "ENOENT" ? new Set<string>() : null,
   );
-  const probeResults = await mapConcurrent(probed, SCAN_CONCURRENCY, getWorktreeGitFacts);
-  const factsByPath = new Map(probed.map((path, index) => [path, probeResults[index]!]));
+
+  const inScope = (commonDir: string | null): boolean =>
+    scope === "all" || commonDir === scope.commonDir;
+  const realpathCache = new Map<string, Promise<string>>();
+  const probeLimit = createLimiter(SCAN_CONCURRENCY);
+  const probePromises = new Map<string, Promise<WorktreeGitFacts>>();
+  const factsByPath = new Map<string, WorktreeGitFacts>();
+
+  const workspaceEntries = entries.filter(
+    (entry) => (entry.isDirectory() || entry.isSymbolicLink()) && entry.name !== OWNER_DIR_NAME,
+  );
+  // Pipeline discovery and git status probing: each in-scope accessible worktree
+  // starts probing as soon as its workspace is discovered, while preserving exact
+  // directory listing order in the returned array.
+  const discovered = await mapConcurrent(workspaceEntries, DISCOVER_CONCURRENCY, async (entry) => {
+    const wsPath = join(taskRoot, entry.name);
+    const { linked, artifacts } = await discoverWorkspaceContents(wsPath, {
+      collectArtifacts: true,
+      realpathCache,
+    });
+    for (const f of linked) {
+      if (!inScope(f.commonDir)) continue;
+      if (f.inaccessible) {
+        factsByPath.set(f.path, {
+          ...EMPTY_WORKTREE_FACTS,
+          dirty: { staged: [], unstaged: [] },
+        });
+      } else if (!probePromises.has(f.path)) {
+        probePromises.set(
+          f.path,
+          probeLimit(() => getWorktreeGitFacts(f.path)),
+        );
+      }
+    }
+    return { entry: entry.name, wsPath, linkedList: linked, artifacts };
+  });
+
+  const [existingOwnerFiles] = await Promise.all([
+    ownersDirPromise,
+    Promise.all(
+      [...probePromises.entries()].map(async ([wtPath, promise]) => {
+        factsByPath.set(wtPath, await promise);
+      }),
+    ),
+  ]);
+
+  const describeOwnerFn =
+    existingOwnerFiles === null || existingOwnerFiles.size > 0
+      ? (await import("./owner-lock.ts")).describeOwner
+      : null;
 
   const workspaces: ScannedTaskWorkspace[] = [];
-  for (const { entry, wsPath, linked } of listed) {
+  for (const item of discovered) {
+    if (item.linkedList.length === 0) continue;
+    const linked = new Map<string, LinkedWorktreeFact>(
+      item.linkedList.map((f) => [f.name, { path: f.path, commonDir: f.commonDir }]),
+    );
     const repos: ManagedRepoStatus[] = [];
     for (const [sub, worktree] of linked) {
       const identity = laneIdentity(sub, linked);
@@ -685,32 +961,21 @@ export async function scanTaskWorkspaces(
         classification: "MANAGED_TASK_WORKTREE" as const,
       };
       const facts = factsByPath.get(worktree.path);
+      const owner = scanOwnerFast(taskRoot, worktree.path, existingOwnerFiles, describeOwnerFn);
       repos.push(
         facts
-          ? { ...base, facts: "full", ...facts, owner: scanOwner(taskRoot, worktree.path) }
-          : { ...base, facts: "omitted", owner: scanOwner(taskRoot, worktree.path) },
+          ? { ...base, facts: "full", ...facts, owner }
+          : { ...base, facts: "omitted", owner },
       );
     }
 
-    const artifacts: string[] = [];
-    try {
-      const files = await readdir(wsPath);
-      for (const f of files) {
-        if (f.endsWith(".md") || f.endsWith(".json") || f.endsWith(".txt")) {
-          artifacts.push(f);
-        }
-      }
-    } catch {
-      // workspace dir may not be readable
-    }
-
     workspaces.push({
-      workspace: wsPath,
-      key: entry,
-      task: entry,
-      identity: decodeTaskWorkspaceName(entry),
+      workspace: item.wsPath,
+      key: item.entry,
+      task: item.entry,
+      identity: decodeTaskWorkspaceName(item.entry),
       repos,
-      artifacts,
+      artifacts: item.artifacts,
     });
   }
 
@@ -719,11 +984,54 @@ export async function scanTaskWorkspaces(
 
 
 
+function formatManagedHint(managed: string[]): string | null {
+  if (managed.length === 0) return null;
+  if (managed.length === 1) return managed[0]!;
+  const shown = managed.slice(0, 8).join("\n  ");
+  return `\n  ${shown}${managed.length > 8 ? `\n  … (${managed.length} managed worktrees total)` : ""}`;
+}
+
+/** Fast path: read `<root>/.git/worktrees/<id>/gitdir` files directly without
+ *  spawning git. Returns null to signal fallback to `git worktree list`. */
+function managedWorktreesFromAdminDir(root: string, taskRoot: string): string[] | null {
+  if (isLinkedWorktree(root)) return null;
+  const worktreesDir = join(root, ".git", "worktrees");
+  let entries: string[];
+  try {
+    entries = readdirSync(worktreesDir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return [];
+    return null;
+  }
+  if (entries.length === 0) return [];
+  entries.sort();
+  const managed: string[] = [];
+  for (const entry of entries) {
+    const entryDir = join(worktreesDir, entry);
+    let raw: string;
+    try {
+      raw = readFileSync(join(entryDir, "gitdir"), "utf8");
+    } catch {
+      return null;
+    }
+    const target = pointerValue(raw);
+    if (!target || target.includes("\n")) return null;
+    const gitFile = isAbsolute(target) ? target : resolve(entryDir, target);
+    if (!gitFile.endsWith("/.git")) return null;
+    const wt = realpath(gitFile.slice(0, -"/.git".length));
+    if (underTaskRoot(wt, taskRoot)) managed.push(wt);
+  }
+  return managed;
+}
+
 /** Managed worktrees of the SAME repository that a blocked primary-checkout
  *  mutation should be redirected to: all of them when several exist, none
  *  invented when there are none. */
 export function managedWorktreeHint(root: string, taskRoot: string): string | null {
-  const proc = spawnSync("git", ["-C", root, "worktree", "list", "--porcelain"], {
+  const direct = managedWorktreesFromAdminDir(root, taskRoot);
+  if (direct !== null) return formatManagedHint(direct);
+  const proc = spawnSync(configuredGitExecutable, ["-C", root, "worktree", "list", "--porcelain"], {
     encoding: "utf8",
   });
   if (proc.status !== 0) return null;
@@ -733,9 +1041,6 @@ export function managedWorktreeHint(root: string, taskRoot: string): string | nu
     const wt = line.slice("worktree ".length);
     if (underTaskRoot(wt, taskRoot)) managed.push(wt);
   }
-  if (managed.length === 0) return null;
-  if (managed.length === 1) return managed[0];
-  const shown = managed.slice(0, 8).join("\n  ");
-  return `\n  ${shown}${managed.length > 8 ? `\n  … (${managed.length} managed worktrees total)` : ""}`;
+  return formatManagedHint(managed);
 }
 

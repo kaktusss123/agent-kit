@@ -11,6 +11,8 @@
 
 import { spawn } from "node:child_process";
 import {
+	accessSync,
+	constants as fsConstants,
 	lstatSync,
 	mkdirSync,
 	readlinkSync,
@@ -21,7 +23,7 @@ import {
 	writeSync,
 } from "node:fs";
 import { constants as osConstants } from "node:os";
-import { dirname } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 export class FatalError extends Error {
 	constructor(message, exitCode = 2) {
@@ -91,6 +93,30 @@ export function readlinkOrNull(path) {
 	} catch {
 		return null;
 	}
+}
+
+let cachedGitPath = null;
+let cachedGitEnvPath = null;
+
+// Resolve `git` to an absolute path once per PATH value so child_process spawns
+// skip repeated PATH probing (which serializes spawns in libuv on macOS).
+export function resolveGitBinary() {
+	const pathEnv = process.env.PATH ?? "";
+	if (cachedGitPath !== null && cachedGitEnvPath === pathEnv) return cachedGitPath;
+	for (const entry of pathEnv.split(":")) {
+		if (!entry) continue;
+		const candidate = resolve(entry, "git");
+		try {
+			if (!statSync(candidate).isFile()) continue;
+			accessSync(candidate, fsConstants.X_OK);
+			cachedGitPath = candidate;
+			cachedGitEnvPath = pathEnv;
+			return candidate;
+		} catch {
+			continue;
+		}
+	}
+	return "git";
 }
 
 // Atomic replacement of a small state file: write a sibling temporary file,
