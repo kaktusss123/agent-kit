@@ -113,6 +113,7 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+	accessSync,
 	chmodSync,
 	constants as fsConstants,
 	lstatSync,
@@ -339,7 +340,20 @@ function makeWritable(path, isRoot = true) {
 		return;
 	}
 	for (const entry of entries) {
-		if (entry.isDirectory()) makeWritable(join(path, entry.name), false);
+		if (entry.isDirectory()) {
+			makeWritable(join(path, entry.name), false);
+		} else if (
+			!entry.isFile() &&
+			!entry.isSymbolicLink() &&
+			!entry.isFIFO() &&
+			!entry.isSocket() &&
+			!entry.isBlockDevice() &&
+			!entry.isCharacterDevice()
+		) {
+			// DT_UNKNOWN on filesystems such as XFS ftype=0 / NFS / FUSE: fall back to lstat.
+			const child = join(path, entry.name);
+			if (lstatOrNull(child)?.isDirectory()) makeWritable(child, false);
+		}
 	}
 }
 
@@ -389,15 +403,17 @@ async function gitAsync(repo, args) {
 // files elsewhere (drafts, .env, downloads) can never be published under
 // the sha and must not refuse the snapshot.
 async function resolveHead(repo) {
+	// Place bare `HEAD` before `--abbrev-ref HEAD`: `--abbrev-ref` is sticky for
+	// all subsequent ref arguments in git rev-parse.
 	const [combined, status] = await Promise.all([
-		gitAsync(repo, ["rev-parse", "--git-dir", "--abbrev-ref", "HEAD", "--verify", "HEAD"]),
+		gitAsync(repo, ["rev-parse", "--git-dir", "HEAD", "--abbrev-ref", "HEAD"]),
 		gitAsync(repo, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal", "--", "extensions"]),
 	]);
 	let sha = null;
 	if (combined !== null) {
 		const lines = combined.split("\n");
-		if (lines.length === 3 && lines[1] && lines[1] !== "HEAD" && SHA_NAME.test(lines[2])) {
-			sha = lines[2];
+		if (lines.length === 3 && SHA_NAME.test(lines[1]) && lines[2] && lines[2] !== "HEAD") {
+			sha = lines[1];
 		}
 	}
 	if (sha === null) {
@@ -508,17 +524,50 @@ const DARWIN_CLONEFILE_SRC = join(dirname(fileURLToPath(import.meta.url)), "darw
 
 async function runPool(items, limit, fn) {
 	let next = 0;
+	let firstError = null;
 	await Promise.all(
 		Array.from({ length: Math.min(limit, items.length) }, async () => {
-			while (next < items.length) {
+			while (firstError === null && next < items.length) {
 				const item = items[next++];
-				await fn(item);
+				try {
+					await fn(item);
+				} catch (err) {
+					if (firstError === null) firstError = err;
+					return;
+				}
 			}
 		}),
 	);
+	if (firstError !== null) throw firstError;
 }
 
-function ensureDarwinClonefileHelper() {
+function isSafeHelperDir(dir, myUid) {
+	const st = lstatOrNull(dir);
+	if (!st || !st.isDirectory()) return false;
+	if (myUid !== null && st.uid !== myUid) return false;
+	return (st.mode & 0o022) === 0;
+}
+
+function isSafeHelperBinary(file, myUid) {
+	const st = lstatOrNull(file);
+	if (!st || !st.isFile()) return false;
+	if (myUid !== null && st.uid !== myUid) return false;
+	if ((st.mode & 0o022) !== 0) return false;
+	try {
+		accessSync(file, fsConstants.X_OK);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function defaultStateDir() {
+	const home = process.env.HOME || homedir();
+	const stateHome = process.env.XDG_STATE_HOME || join(home, ".local", "state");
+	return join(stateHome, "agent-kit");
+}
+
+function ensureDarwinClonefileHelper(stateDir) {
 	if (process.platform !== "darwin") return null;
 	if (process.env.AGENT_KIT_SNAPSHOT_NO_CLONEFILE === "1") return null;
 	let source;
@@ -528,33 +577,39 @@ function ensureDarwinClonefileHelper() {
 		return null;
 	}
 	const hash = createHash("sha256").update(source).digest("hex").slice(0, 12);
-	const home = process.env.HOME || homedir();
-	const stateHome = process.env.XDG_STATE_HOME || join(home, ".local", "state");
+	const myUid = typeof process.getuid === "function" ? process.getuid() : null;
 	const binName = `darwin-clonefile-${process.arch}-${hash}`;
 	const candidateDirs = [
-		join(stateHome, "agent-kit", "helpers"),
-		join(tmpdir(), "agent-kit-helpers"),
+		join(stateDir || defaultStateDir(), "helpers"),
+		join(tmpdir(), `agent-kit-helpers-${myUid ?? "user"}`),
 	];
-	for (const dir of candidateDirs) {
-		const existing = join(dir, binName);
-		if (statOrNull(existing)?.isFile() === true) return existing;
-	}
+	let compiler = null;
 
-	const compiler = statOrNull("/usr/bin/cc")?.isFile() ? "/usr/bin/cc" : "cc";
+	// Try the user state directory completely (lookup, then compile) before ever
+	// considering the per-UID tmpdir fallback, and reject symlinks or foreign/writable paths.
 	for (const helperDir of candidateDirs) {
 		const helperBin = join(helperDir, binName);
+		if (isSafeHelperDir(helperDir, myUid) && isSafeHelperBinary(helperBin, myUid)) {
+			return helperBin;
+		}
 		try {
-			mkdirSync(helperDir, { recursive: true });
+			mkdirSync(helperDir, { recursive: true, mode: 0o700 });
 		} catch {
 			continue;
+		}
+		if (!isSafeHelperDir(helperDir, myUid)) continue;
+		if (isSafeHelperBinary(helperBin, myUid)) return helperBin;
+		if (compiler === null) {
+			compiler = statOrNull("/usr/bin/cc")?.isFile() ? "/usr/bin/cc" : "cc";
 		}
 		const tmpBin = `${helperBin}.tmp-${process.pid}-${token()}`;
 		try {
 			execFileSync(compiler, ["-O1", "-pthread", DARWIN_CLONEFILE_SRC, "-o", tmpBin], {
 				stdio: ["ignore", "ignore", "ignore"],
 			});
+			chmodSync(tmpBin, 0o700);
 			renameSync(tmpBin, helperBin);
-			return helperBin;
+			if (isSafeHelperBinary(helperBin, myUid)) return helperBin;
 		} catch {
 			try {
 				unlinkSync(tmpBin);
@@ -585,31 +640,39 @@ function runDarwinClonefile(helperBin, mode, src, dst) {
 async function copyTree(src, dst, { dereference = false } = {}) {
 	const dirsToChmod = [];
 	const fileTasks = [];
+	let firstError = null;
 
 	async function walk(s, d) {
-		const st = dereference ? await statAsync(s) : await lstatAsync(s);
-		if (st.isSymbolicLink()) {
-			await symlinkAsync(await readlinkAsync(s), d);
-			return;
+		if (firstError !== null) return;
+		try {
+			const st = dereference ? await statAsync(s) : await lstatAsync(s);
+			if (firstError !== null) return;
+			if (st.isSymbolicLink()) {
+				await symlinkAsync(await readlinkAsync(s), d);
+				return;
+			}
+			if (st.isDirectory()) {
+				// Created writable and narrowed afterwards: a 0555 source directory must
+				// still accept the children that go into it. Timestamps are not
+				// preserved - nothing reads them, and a snapshot's identity is its sha.
+				await mkdirAsync(d, { mode: 0o700 });
+				dirsToChmod.push([d, st.mode & 0o7777]);
+				const entries = await readdirAsync(s);
+				await Promise.all(entries.map((entry) => walk(join(s, entry), join(d, entry))));
+				return;
+			}
+			if (st.isFile()) {
+				fileTasks.push([s, d, st.mode & 0o7777]);
+				return;
+			}
+			die(`snapshot: cannot copy ${s}: it is not a regular file or directory`);
+		} catch (err) {
+			if (firstError === null) firstError = err;
 		}
-		if (st.isDirectory()) {
-			// Created writable and narrowed afterwards: a 0555 source directory must
-			// still accept the children that go into it. Timestamps are not
-			// preserved - nothing reads them, and a snapshot's identity is its sha.
-			await mkdirAsync(d, { mode: 0o700 });
-			dirsToChmod.push([d, st.mode & 0o7777]);
-			const entries = await readdirAsync(s);
-			await Promise.all(entries.map((entry) => walk(join(s, entry), join(d, entry))));
-			return;
-		}
-		if (st.isFile()) {
-			fileTasks.push([s, d, st.mode & 0o7777]);
-			return;
-		}
-		die(`snapshot: cannot copy ${s}: it is not a regular file or directory`);
 	}
 
 	await walk(src, dst);
+	if (firstError !== null) throw firstError;
 	await runPool(fileTasks, FS_CONCURRENCY, async ([s, d, mode]) => {
 		await copyFileAsync(s, d, fsConstants.COPYFILE_FICLONE);
 		await chmodAsync(d, mode);
@@ -626,23 +689,31 @@ async function copyTree(src, dst, { dereference = false } = {}) {
 async function linkTree(src, dst) {
 	const dirsToChmod = [];
 	const fileTasks = [];
+	let firstError = null;
 
 	async function walk(s, d) {
-		const st = await lstatAsync(s);
-		if (st.isDirectory()) {
-			await mkdirAsync(d, { mode: 0o700 });
-			dirsToChmod.push([d, st.mode & 0o7777]);
-			const entries = await readdirAsync(s);
-			await Promise.all(entries.map((entry) => walk(join(s, entry), join(d, entry))));
-			return;
+		if (firstError !== null) return;
+		try {
+			const st = await lstatAsync(s);
+			if (firstError !== null) return;
+			if (st.isDirectory()) {
+				await mkdirAsync(d, { mode: 0o700 });
+				dirsToChmod.push([d, st.mode & 0o7777]);
+				const entries = await readdirAsync(s);
+				await Promise.all(entries.map((entry) => walk(join(s, entry), join(d, entry))));
+				return;
+			}
+			if (!st.isFile()) {
+				die(`snapshot: cannot link ${s}: a published snapshot holds only directories and files`);
+			}
+			fileTasks.push([s, d, st.mode & 0o7777]);
+		} catch (err) {
+			if (firstError === null) firstError = err;
 		}
-		if (!st.isFile()) {
-			die(`snapshot: cannot link ${s}: a published snapshot holds only directories and files`);
-		}
-		fileTasks.push([s, d, st.mode & 0o7777]);
 	}
 
 	await walk(src, dst);
+	if (firstError !== null) throw firstError;
 	await runPool(fileTasks, FS_CONCURRENCY, async ([s, d, mode]) => {
 		try {
 			await linkAsync(s, d);
@@ -656,8 +727,8 @@ async function linkTree(src, dst) {
 	}
 }
 
-async function materializeNodeModules(source, dest) {
-	const helperBin = ensureDarwinClonefileHelper();
+async function materializeNodeModules(source, dest, stateDir) {
+	const helperBin = ensureDarwinClonefileHelper(stateDir);
 	if (helperBin) {
 		const mode = source.hardlink ? "strict" : "deref";
 		const res = await runDarwinClonefile(helperBin, mode, source.path, dest);
@@ -782,7 +853,7 @@ async function copyCommittedExtensions(repo, dest, files) {
 	if (root?.isDirectory()) chmodSync(dest, root.mode & 0o7777);
 }
 
-async function buildSnapshot(repo, releases, sha, tmp) {
+async function buildSnapshot(repo, releases, sha, tmp, stateDir) {
 	const source = nodeModulesSource(repo, releases);
 	mkdirSync(tmp);
 	// Overlap listing/copying committed extensions with node_modules cloning,
@@ -799,7 +870,7 @@ async function buildSnapshot(repo, releases, sha, tmp) {
 			}
 			await copyCommittedExtensions(repo, join(tmp, "extensions"), extensions);
 		})(),
-		materializeNodeModules(source, join(tmp, "node_modules")),
+		materializeNodeModules(source, join(tmp, "node_modules"), stateDir),
 	]);
 	if (extRes.status === "rejected") throw extRes.reason;
 	if (nmRes.status === "rejected") throw nmRes.reason;
@@ -1267,7 +1338,7 @@ function resolveReleasesDir(argument) {
 // again. The one probe that runs earlier answers a setup error rather than a
 // content question: a directory that is not a git checkout at all is refused
 // before an empty releases dir is created for it.
-export async function snapshot(repo, args) {
+export async function snapshot(repo, args, { stateDir } = {}) {
 	if (args.length !== 1 || args[0] === "") {
 		die("snapshot takes exactly one argument: <releases-dir> (see: agent-kit help)");
 	}
@@ -1331,7 +1402,7 @@ export async function snapshot(repo, args) {
 		}
 
 		tmp = join(releases, `${TMP_PREFIX}${head.sha}-${process.pid}-${token()}`);
-		await buildSnapshot(repo, releases, head.sha, tmp);
+		await buildSnapshot(repo, releases, head.sha, tmp, stateDir);
 		publishSnapshot(releases, head.sha, tmp, () => verifyLock(lock, "the publish rename"));
 		tmp = "";
 		flipCurrent(releases, head.sha, () => verifyLock(lock, "the current flip"));

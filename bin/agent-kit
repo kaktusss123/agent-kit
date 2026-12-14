@@ -208,7 +208,7 @@ async function main(argv) {
 				import("./lib/snapshot.mjs"),
 			]);
 			const paths = resolvePaths(argv.entry);
-			return await snapshot(paths.repo, rest);
+			return await snapshot(paths.repo, rest, { stateDir: paths.stateDir });
 		}
 		case "status": {
 			if (rest.length > 0) throw new FatalError("status takes no arguments (see: agent-kit help)");

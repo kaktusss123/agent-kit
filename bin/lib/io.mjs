@@ -23,7 +23,7 @@ import {
 	writeSync,
 } from "node:fs";
 import { constants as osConstants } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 
 export class FatalError extends Error {
 	constructor(message, exitCode = 2) {

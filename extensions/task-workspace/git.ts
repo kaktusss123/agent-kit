@@ -6,7 +6,6 @@
  * or environment lookup lives here.
  */
 import { isAbsolute, join, relative, resolve } from "node:path";
-import { createHash } from "node:crypto";
 import {
   decodeTaskWorkspaceName,
   encodeTaskWorkspaceName,
@@ -14,7 +13,7 @@ import {
   percentTaskWorkspaceName,
   taskWorkspaceLayout,
 } from "./workspace-path.ts";
-import type { OwnerView } from "./owner-lock.ts";
+import { describeOwner, OWNER_DIR_NAME, ownerRecordPath, type OwnerView } from "./owner-lock.ts";
 import { realpath } from "./realpath.ts";
 import { homedir } from "node:os";
 import { spawn, spawnSync } from "node:child_process";
@@ -453,11 +452,18 @@ function pointerValue(content: string): string {
 }
 
 type PointerCommonDirResult =
-  | { status: "ok"; commonDir: string }
+  | { status: "ok"; commonDir: string; gitdir: string }
   | { status: "inaccessible" }
   | { status: "fallback" };
 
 const DEFINITIVE_POINTER_ERRORS = new Set(["ENOENT", "ENOTDIR", "EPERM", "EACCES"]);
+
+function parseGitdirTarget(gitFileContent: string): string | null {
+  const pointer = pointerValue(gitFileContent);
+  if (!pointer.startsWith("gitdir: ")) return null;
+  const target = pointer.slice("gitdir: ".length);
+  return target && !target.includes("\n") ? target : null;
+}
 
 function cachedRealpath(target: string, cache?: Map<string, Promise<string>>): Promise<string> {
   if (!cache) return realpathAsync(target);
@@ -476,10 +482,8 @@ async function resolveCommonDirFromPointerAsync(
   gitFileContent: string,
   realpathCache?: Map<string, Promise<string>>,
 ): Promise<PointerCommonDirResult> {
-  const pointer = pointerValue(gitFileContent);
-  if (!pointer.startsWith("gitdir: ")) return { status: "fallback" };
-  const target = pointer.slice("gitdir: ".length);
-  if (!target || target.includes("\n")) return { status: "fallback" };
+  const target = parseGitdirTarget(gitFileContent);
+  if (!target) return { status: "fallback" };
   try {
     const gitdir = isAbsolute(target)
       ? target
@@ -509,7 +513,7 @@ async function resolveCommonDirFromPointerAsync(
         ? { status: "inaccessible" }
         : { status: "fallback" };
     }
-    return { status: "ok", commonDir: await cachedRealpath(common, realpathCache) };
+    return { status: "ok", commonDir: await cachedRealpath(common, realpathCache), gitdir: realGitdir };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     return code && DEFINITIVE_POINTER_ERRORS.has(code)
@@ -527,36 +531,34 @@ export async function getRepoRootSummary(
   try {
     const st = await statAsync(dotGit);
     if (st.isDirectory()) {
-      const [commonDir, headRaw] = await Promise.all([
+      const [realDotGit, headRaw, commondirCode] = await Promise.all([
         realpathAsync(dotGit),
         readFile(join(dotGit, "HEAD"), "utf-8").catch(() => null),
+        statAsync(join(dotGit, "commondir")).then(
+          () => "EXISTS" as const,
+          (error) => (error as NodeJS.ErrnoException).code ?? "ERR",
+        ),
       ]);
+      // Only trust `.git` as its own commonDir when HEAD exists and no commondir file overrides it.
       const branch = headRaw !== null ? parseHeadBranch(headRaw) : null;
-      return {
-        branch: branch ?? (await getRepoBranch(repoRoot)),
-        commonDir,
-        isLinked: false,
-      };
+      const directCommonDir = headRaw !== null && commondirCode === "ENOENT" ? realDotGit : null;
+      const [resolvedBranch, commonDir] = await Promise.all([
+        branch !== null ? Promise.resolve(branch) : getRepoBranch(repoRoot),
+        directCommonDir !== null ? Promise.resolve(directCommonDir) : getRepoCommonDir(repoRoot),
+      ]);
+      return { branch: resolvedBranch, commonDir, isLinked: false };
     }
     if (st.isFile()) {
       const gitContent = await readFile(dotGit, "utf-8");
-      if (gitContent.startsWith("gitdir:")) {
-        const pointer = pointerValue(gitContent);
-        const target = pointer.slice("gitdir: ".length);
-        if (target && !target.includes("\n")) {
-          const gitdir = isAbsolute(target) ? target : resolve(await realpathAsync(repoRoot), target);
-          const realGitdir = await realpathAsync(gitdir);
-          const [ptr, headRaw] = await Promise.all([
-            resolveCommonDirFromPointerAsync(repoRoot, gitContent),
-            readFile(join(realGitdir, "HEAD"), "utf-8").catch(() => null),
-          ]);
-          const branch = headRaw !== null ? parseHeadBranch(headRaw) : null;
-          return {
-            branch: branch ?? (await getRepoBranch(repoRoot)),
-            commonDir: ptr.status === "ok" ? ptr.commonDir : await getRepoCommonDir(repoRoot),
-            isLinked: true,
-          };
-        }
+      const ptr = await resolveCommonDirFromPointerAsync(repoRoot, gitContent);
+      if (ptr.status === "ok") {
+        const headRaw = await readFile(join(ptr.gitdir, "HEAD"), "utf-8").catch(() => null);
+        const branch = headRaw !== null ? parseHeadBranch(headRaw) : null;
+        return {
+          branch: branch ?? (await getRepoBranch(repoRoot)),
+          commonDir: ptr.commonDir,
+          isLinked: true,
+        };
       }
     }
   } catch {
@@ -571,16 +573,18 @@ export async function getRepoRootSummary(
 
 function parseHeadBranch(raw: string): string | null {
   const line = pointerValue(raw);
-  if (line.startsWith("ref: refs/heads/")) return line.slice("ref: refs/heads/".length);
+  if (line.startsWith("ref: refs/heads/")) {
+    const name = line.slice("ref: refs/heads/".length);
+    // Git 2.45+ reftable repositories write a `.invalid` stub into `.git/HEAD`.
+    return name && name !== ".invalid" ? name : null;
+  }
   if (/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(line)) return "";
   return null;
 }
 
 function resolveCommonDirFromPointer(worktree: string, gitFileContent: string): PointerCommonDirResult {
-  const pointer = pointerValue(gitFileContent);
-  if (!pointer.startsWith("gitdir: ")) return { status: "fallback" };
-  const target = pointer.slice("gitdir: ".length);
-  if (!target || target.includes("\n")) return { status: "fallback" };
+  const target = parseGitdirTarget(gitFileContent);
+  if (!target) return { status: "fallback" };
   try {
     // Skip realpathSync(worktree) when the pointer is already absolute (the common case).
     const gitdir = isAbsolute(target) ? target : resolve(realpathSync(worktree), target);
@@ -609,7 +613,7 @@ function resolveCommonDirFromPointer(worktree: string, gitFileContent: string): 
       if (!commondir || commondir.includes("\n")) return { status: "fallback" };
       common = resolve(realGitdir, commondir);
     }
-    return { status: "ok", commonDir: realpathSync(common) };
+    return { status: "ok", commonDir: realpathSync(common), gitdir: realGitdir };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     return code && DEFINITIVE_POINTER_ERRORS.has(code)
@@ -685,6 +689,28 @@ interface DiscoveredWorktree {
   inaccessible: boolean;
 }
 
+/** True when a Dirent is a directory, symlink, or DT_UNKNOWN (on Linux XFS
+ *  ftype=0, NFS, or FUSE mounts where every `is*()` method returns false). */
+function couldBeDirOrSymlink(entry: {
+  isDirectory(): boolean;
+  isSymbolicLink(): boolean;
+  isFile(): boolean;
+  isFIFO(): boolean;
+  isSocket(): boolean;
+  isBlockDevice(): boolean;
+  isCharacterDevice(): boolean;
+}): boolean {
+  return (
+    entry.isDirectory() ||
+    entry.isSymbolicLink() ||
+    (!entry.isFile() &&
+      !entry.isFIFO() &&
+      !entry.isSocket() &&
+      !entry.isBlockDevice() &&
+      !entry.isCharacterDevice())
+  );
+}
+
 async function discoverWorkspaceContents(
   wsPath: string,
   options: {
@@ -713,7 +739,7 @@ async function discoverWorkspaceContents(
     }
   }
 
-  const candidates = entries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink());
+  const candidates = entries.filter(couldBeDirOrSymlink);
   const resolved = await Promise.all(
     candidates.map(async (entry): Promise<DiscoveredWorktree | null> => {
       const subPath = join(wsPath, entry.name);
@@ -768,30 +794,19 @@ export async function linkedWorktreeFacts(
   return linked.map(({ name, path, commonDir }) => ({ name, path, commonDir }));
 }
 
-const OWNER_DIR_NAME = ".owners";
-
-function fastOwnerRecordName(workspace: string): string {
-  return `${createHash("sha256").update(workspace).digest("hex").slice(0, 32)}.json`;
-}
-
-/** Ownership view of one worktree; skips loading owner-lock and per-worktree
- *  fs reads when `<taskRoot>/.owners` was read cleanly and has no matching file. */
+/** Ownership view of one worktree; skips per-worktree fs reads when
+ *  `<taskRoot>/.owners` was read cleanly and has no matching record file. */
 function scanOwnerFast(
   taskRoot: string,
   workspace: string,
-  existingOwnerFiles: ReadonlySet<string> | null,
-  describeOwnerFn: ((tr: string, ws: string) => OwnerView) | null,
+  existingOwnerPaths: ReadonlySet<string> | null,
 ): OwnerView {
-  const fileName = fastOwnerRecordName(workspace);
-  const recordPath = join(taskRoot, OWNER_DIR_NAME, fileName);
-  if (existingOwnerFiles !== null && !existingOwnerFiles.has(fileName)) {
+  const recordPath = ownerRecordPath(taskRoot, workspace);
+  if (existingOwnerPaths !== null && !existingOwnerPaths.has(recordPath)) {
     return { state: "free", workspace, recordPath };
   }
-  if (!describeOwnerFn) {
-    return { state: "unknown", workspace, recordPath, problem: "owner inspection unavailable" };
-  }
   try {
-    return describeOwnerFn(taskRoot, workspace);
+    return describeOwner(taskRoot, workspace);
   } catch (error) {
     return {
       state: "unknown",
@@ -886,10 +901,12 @@ export async function scanTaskWorkspaces(
     return [];
   }
 
-  // Read .owners directory once instead of per-worktree ENOENT probes; only
-  // load owner-lock when records exist or .owners failed with a non-ENOENT error.
-  const ownersDirPromise = readdir(join(taskRoot, OWNER_DIR_NAME)).then(
-    (files): ReadonlySet<string> | null => new Set(files.filter((f) => f.endsWith(".json"))),
+  // Read .owners directory once instead of per-worktree ENOENT probes;
+  // non-ENOENT errors fall back to describeOwner (fail-closed `unknown`).
+  const ownersDir = join(taskRoot, OWNER_DIR_NAME);
+  const ownersDirPromise = readdir(ownersDir).then(
+    (files): ReadonlySet<string> | null =>
+      new Set(files.filter((f) => f.endsWith(".json")).map((f) => join(ownersDir, f))),
     (err): ReadonlySet<string> | null =>
       (err as NodeJS.ErrnoException)?.code === "ENOENT" ? new Set<string>() : null,
   );
@@ -902,7 +919,7 @@ export async function scanTaskWorkspaces(
   const factsByPath = new Map<string, WorktreeGitFacts>();
 
   const workspaceEntries = entries.filter(
-    (entry) => (entry.isDirectory() || entry.isSymbolicLink()) && entry.name !== OWNER_DIR_NAME,
+    (entry) => couldBeDirOrSymlink(entry) && entry.name !== OWNER_DIR_NAME,
   );
   // Pipeline discovery and git status probing: each in-scope accessible worktree
   // starts probing as soon as its workspace is discovered, while preserving exact
@@ -930,7 +947,7 @@ export async function scanTaskWorkspaces(
     return { entry: entry.name, wsPath, linkedList: linked, artifacts };
   });
 
-  const [existingOwnerFiles] = await Promise.all([
+  const [existingOwnerPaths] = await Promise.all([
     ownersDirPromise,
     Promise.all(
       [...probePromises.entries()].map(async ([wtPath, promise]) => {
@@ -938,11 +955,6 @@ export async function scanTaskWorkspaces(
       }),
     ),
   ]);
-
-  const describeOwnerFn =
-    existingOwnerFiles === null || existingOwnerFiles.size > 0
-      ? (await import("./owner-lock.ts")).describeOwner
-      : null;
 
   const workspaces: ScannedTaskWorkspace[] = [];
   for (const item of discovered) {
@@ -961,7 +973,7 @@ export async function scanTaskWorkspaces(
         classification: "MANAGED_TASK_WORKTREE" as const,
       };
       const facts = factsByPath.get(worktree.path);
-      const owner = scanOwnerFast(taskRoot, worktree.path, existingOwnerFiles, describeOwnerFn);
+      const owner = scanOwnerFast(taskRoot, worktree.path, existingOwnerPaths);
       repos.push(
         facts
           ? { ...base, facts: "full", ...facts, owner }

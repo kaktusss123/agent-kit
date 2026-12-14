@@ -21,6 +21,7 @@ import { after, before, describe, test } from "node:test";
 import { expect } from "../../tests/support/expect.ts";
 import {
   commonDirFromPointer,
+  getRepoRootSummary,
   getWorktreeGitFacts,
   linkedWorktreeFacts,
   managedWorktreeHint,
@@ -303,6 +304,20 @@ describe("task_status scan", () => {
     expect(managedWorktreeHint(soloRepo, taskRoot)).toBeNull();
     expect(managedWorktreeHint(repoA, taskRoot)).toContain(join(wsOne, "a"));
     expect(managedWorktreeHint(repoA, taskRoot)).toContain(join(wsOne, "a__lane"));
+  });
+
+  test("getRepoRootSummary falls back cleanly on broken .git directories and .invalid HEAD stubs", async () => {
+    const brokenRepo = join(base, "broken-dot-git");
+    mkdirSync(join(brokenRepo, ".git"), { recursive: true });
+    const broken = await getRepoRootSummary(brokenRepo);
+    expect(broken.commonDir).toBeNull();
+    expect(broken.branch).toBe("");
+
+    const stubRepo = join(base, "reftable-stub");
+    mkdirSync(join(stubRepo, ".git"), { recursive: true });
+    writeFileSync(join(stubRepo, ".git", "HEAD"), "ref: refs/heads/.invalid\n");
+    const stub = await getRepoRootSummary(stubRepo);
+    expect(stub.branch).not.toBe(".invalid");
   });
 });
 
