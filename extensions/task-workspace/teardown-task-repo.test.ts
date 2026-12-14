@@ -525,28 +525,28 @@ describe("teardown_task_repo squash and cherry-pick detection", () => {
     expect(mergeEditRes.status).toBe("branch_unmerged");
 
     // 6. Duplicate patch-id commits where only ONE was cherry-picked must refuse (multiplicity check).
-    writeFileSync(
-      join(source, "dup.txt"),
-      [
-        "sec1",
-        "ctx1",
-        "ctx2",
-        "ctx3",
-        "OLD",
-        "end1",
-        "pad1",
-        "pad2",
-        "pad3",
-        "pad4",
-        "sec2",
-        "ctx1",
-        "ctx2",
-        "ctx3",
-        "OLD",
-        "end2",
-        "",
-      ].join("\n"),
-    );
+    const dupBaseLines = [
+      "sec1",
+      "ctx1",
+      "ctx2",
+      "ctx3",
+      "OLD",
+      "post1",
+      "post2",
+      "post3",
+      "pad1",
+      "pad2",
+      "sec2",
+      "ctx1",
+      "ctx2",
+      "ctx3",
+      "OLD",
+      "post1",
+      "post2",
+      "post3",
+      "",
+    ];
+    writeFileSync(join(source, "dup.txt"), dupBaseLines.join("\n"));
     sh(source, "git", "add", "dup.txt");
     sh(source, "git", "commit", "-qm", "seed dup");
     const dupEnsured = await ensureTaskRepo(
@@ -555,38 +555,29 @@ describe("teardown_task_repo squash and cherry-pick detection", () => {
       { taskRoot },
     );
     const dupWt = (dupEnsured as { worktree: string }).worktree;
-    const baseLines = [
-      "sec1",
-      "ctx1",
-      "ctx2",
-      "ctx3",
-      "OLD",
-      "end1",
-      "pad1",
-      "pad2",
-      "pad3",
-      "pad4",
-      "sec2",
-      "ctx1",
-      "ctx2",
-      "ctx3",
-      "OLD",
-      "end2",
-      "",
-    ];
     // Commit 1 edits only the first block (OLD -> NEW).
-    const afterC1 = [...baseLines];
+    const afterC1 = [...dupBaseLines];
     afterC1[4] = "NEW";
     writeFileSync(join(dupWt, "dup.txt"), afterC1.join("\n"));
     sh(dupWt, "git", "add", "dup.txt");
     sh(dupWt, "git", "commit", "-qm", "dup c1");
     const dupC1 = sh(dupWt, "git", "rev-parse", "HEAD");
-    // Commit 2 makes an identical hunk edit in the second block (OLD -> NEW), producing the exact same patch-id.
+    // Commit 2 makes an identical hunk edit with identical 3-line context in block 2.
     const afterC2 = [...afterC1];
     afterC2[14] = "NEW";
     writeFileSync(join(dupWt, "dup.txt"), afterC2.join("\n"));
     sh(dupWt, "git", "add", "dup.txt");
     sh(dupWt, "git", "commit", "-qm", "dup c2");
+    const dupC2 = sh(dupWt, "git", "rev-parse", "HEAD");
+    // Prove the fixture really exercises duplicate patch-ids.
+    const pidOf = (sha: string) =>
+      execFileSync("git", ["patch-id", "--stable"], {
+        input: execFileSync("git", ["-C", dupWt, "show", "-p", sha], { encoding: "utf8" }),
+        encoding: "utf8",
+      })
+        .trim()
+        .split(/\s+/)[0];
+    expect(pidOf(dupC1)).toBe(pidOf(dupC2));
     // Main diverges and cherry-picks ONLY dupC1, leaving dupC2 unmerged.
     writeFileSync(join(source, "dup-diverge.txt"), "d\n");
     sh(source, "git", "add", "dup-diverge.txt");
