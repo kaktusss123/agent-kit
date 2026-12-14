@@ -198,3 +198,28 @@ test('review-loop is bounded and missing review is not approval', () => {
   assert.match(loop, /timeout, failed run, missing response, or exhausted budget is not approval/i);
   assert.match(loop, /delta-only review cannot become plain `PASS`/i);
 });
+
+test('full send authorizes guarded post-merge teardown of only the task workspace; full stop forbids it', () => {
+  const skill = text('skills/full-send/SKILL.md');
+  const send = section(skill, 'Full send');
+  assert.match(
+    send,
+    /After `MERGED` is confirmed at the accepted head, post-merge verification and any explicitly requested deployment finish, and the merged target base ref is fetched locally/i,
+  );
+  assert.match(send, /tear down only this task's managed workspace through the guarded task-workspace teardown/i);
+  assert.match(send, /from outside that workspace/i);
+  assert.match(
+    send,
+    /never while queued, auto-enabled, or unmerged, never bulk `prune`, never other tasks' workspaces, and never manual `rm -rf`, `git worktree remove --force`, or `git branch -D`/i,
+  );
+  assert.match(send, /If teardown refuses or fails, leave any remaining workspace state intact and report the refusal or failure/i);
+  const stop = section(skill, 'Full stop');
+  assert.match(stop, /do not tear down or delete the task workspace in full stop/i);
+  const wsRef = text('skills/git-task/references/task-workspace.md');
+  assert.match(wsRef, /## teardown_task_repo/);
+  assert.match(wsRef, /call it from outside that workspace/i);
+  assert.match(wsRef, /contained in their own existing upstream/i);
+  assert.match(wsRef, /squash \(`squash`\)/i);
+  assert.match(wsRef, /worktree_remove_failed.*branch_delete_blocked/i);
+  assert.match(wsRef, /Never bypass a refusal or failure with raw `rm -rf`, `git worktree remove --force`, or `git branch -D`/i);
+});
