@@ -5,8 +5,8 @@
  */
 import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import { guardManagedWriteTarget } from "../extensions/task-workspace/guard.ts";
-import { sessionStartExports, stripShimFromPath } from "../extensions/task-workspace/cli.ts";
+import { sessionStartExports } from "../extensions/task-workspace/cli.ts";
+import { resolveGitOnPath, stripShimFromPath } from "../extensions/task-workspace/shim-path.ts";
 import { resolveTaskRoot } from "../extensions/task-workspace/task-root.ts";
 
 type RecordValue = Record<string, unknown>;
@@ -39,7 +39,7 @@ export function patchPaths(patch: string): string[] {
   return paths;
 }
 
-export function decision(input: unknown): RecordValue {
+export async function decision(input: unknown): Promise<RecordValue> {
   try {
     if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("expected an object");
     const value = input as RecordValue;
@@ -48,7 +48,8 @@ export function decision(input: unknown): RecordValue {
     const tool = value.tool_input as RecordValue | undefined;
     if (!tool || typeof tool.command !== "string" || !tool.command.trim()) throw new Error("missing tool_input.command");
     // Policy subprocesses must resolve real Git, not recursively enter a shim.
-    process.env.PATH = stripShimFromPath(process.env.PATH ?? "");
+    const cleanPath = stripShimFromPath(process.env.PATH ?? "");
+    process.env.PATH = cleanPath;
     if (value.tool_name === "Bash") {
       const prefix = sessionStartExports(process.env, value.cwd);
       if (!prefix) throw new Error("cannot resolve real Git for the routing shim");
@@ -58,8 +59,15 @@ export function decision(input: unknown): RecordValue {
       } };
     }
     if (value.tool_name !== "apply_patch") throw new Error("unsupported hook tool");
-    for (const path of patchPaths(tool.command)) {
-      const verdict = guardManagedWriteTarget(path, value.cwd, { taskRoot: resolveTaskRoot() });
+    const paths = patchPaths(tool.command);
+    const [{ guardManagedWriteTarget }, { setGitExecutable }] = await Promise.all([
+      import("../extensions/task-workspace/guard.ts"),
+      import("../extensions/task-workspace/git.ts"),
+    ]);
+    setGitExecutable(resolveGitOnPath(cleanPath, value.cwd));
+    const taskRoot = resolveTaskRoot();
+    for (const path of paths) {
+      const verdict = guardManagedWriteTarget(path, value.cwd, { taskRoot });
       if (verdict) return deny(verdict.reason);
     }
     return {};
@@ -69,7 +77,7 @@ export function decision(input: unknown): RecordValue {
 }
 
 try {
-  process.stdout.write(JSON.stringify(decision(JSON.parse(readFileSync(0, "utf8")))) + "\n");
+  process.stdout.write(JSON.stringify(await decision(JSON.parse(readFileSync(0, "utf8")))) + "\n");
 } catch (error) {
   process.stdout.write(JSON.stringify(deny(`Blocked: invalid Codex hook JSON: ${(error as Error).message}`)) + "\n");
 }

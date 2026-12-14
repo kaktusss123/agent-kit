@@ -22,6 +22,7 @@ const ACTIVE_SOURCES = [
   "owner-lock.ts",
   "workspace-path.ts",
   "shim-path.ts",
+  "realpath.ts",
   "task-root.ts",
   "types.ts",
   "shim/classify.mjs",

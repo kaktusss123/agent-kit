@@ -21,8 +21,10 @@ import { after, before, describe, test } from "node:test";
 import { expect } from "../../tests/support/expect.ts";
 import {
   commonDirFromPointer,
+  getRepoRootSummary,
   getWorktreeGitFacts,
   linkedWorktreeFacts,
+  managedWorktreeHint,
   parseBranchStatus,
   scanTaskWorkspaces,
 } from "./git.ts";
@@ -273,6 +275,49 @@ describe("task_status scan", () => {
       upstream: null,
       dirty: clean,
     });
+  });
+
+  test("a dangling worktree inside taskRoot degrades to empty facts without breaking scan order", async () => {
+    const danglingRoot = join(base, "dangling-scan-root");
+    const brokenWs = join(danglingRoot, "feat~2Fbroken");
+    const brokenWt = join(brokenWs, "gone");
+    mkdirSync(brokenWt, { recursive: true });
+    writeFileSync(join(brokenWt, ".git"), "gitdir: /nonexistent/worktrees/gone\n");
+    writeFileSync(join(brokenWs, "SPEC.md"), "spec\n");
+    const scanned = await scanTaskWorkspaces(danglingRoot, { factsScope: "all" });
+    expect(scanned).toHaveLength(1);
+    expect(scanned[0]!.artifacts).toEqual(["SPEC.md"]);
+    expect(scanned[0]!.repos[0]).toMatchObject({
+      name: "gone",
+      path: brokenWt,
+      facts: "full",
+      branch: "",
+      headSha: "",
+      upstream: null,
+      dirty: clean,
+    });
+  });
+
+  test("managedWorktreeHint reads .git/worktrees directly and returns null when none exist", () => {
+    const soloRepo = join(base, "solo-repo");
+    initRepo(soloRepo);
+    expect(managedWorktreeHint(soloRepo, taskRoot)).toBeNull();
+    expect(managedWorktreeHint(repoA, taskRoot)).toContain(join(wsOne, "a"));
+    expect(managedWorktreeHint(repoA, taskRoot)).toContain(join(wsOne, "a__lane"));
+  });
+
+  test("getRepoRootSummary falls back cleanly on broken .git directories and .invalid HEAD stubs", async () => {
+    const brokenRepo = join(base, "broken-dot-git");
+    mkdirSync(join(brokenRepo, ".git"), { recursive: true });
+    const broken = await getRepoRootSummary(brokenRepo);
+    expect(broken.commonDir).toBeNull();
+    expect(broken.branch).toBe("");
+
+    const stubRepo = join(base, "reftable-stub");
+    mkdirSync(join(stubRepo, ".git"), { recursive: true });
+    writeFileSync(join(stubRepo, ".git", "HEAD"), "ref: refs/heads/.invalid\n");
+    const stub = await getRepoRootSummary(stubRepo);
+    expect(stub.branch).not.toBe(".invalid");
   });
 });
 

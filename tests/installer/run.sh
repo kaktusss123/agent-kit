@@ -24,6 +24,9 @@ SANDBOX=""
 PASS=0
 FAIL=0
 CURRENT=""
+NODE_BIN="$(command -v node)"
+NODE_ONLY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agent-kit-node-bin.XXXXXX")"
+ln -s "$NODE_BIN" "$NODE_ONLY_DIR/node"
 
 # --- tiny assert helpers -----------------------------------------------------
 
@@ -113,11 +116,11 @@ new_test() { # <name>
 
 cleanup() {
 	[ -n "$SANDBOX" ] && [ -d "$SANDBOX" ] && chmod -R u+w "$SANDBOX" 2>/dev/null || true
-	rm -rf "$SANDBOX"
+	rm -rf "$SANDBOX" "$NODE_ONLY_DIR"
 }
 trap cleanup EXIT
 
-use_path_empty() { PATH="/usr/bin:/bin"; export PATH; }
+use_path_empty() { PATH="$NODE_ONLY_DIR:/usr/bin:/bin"; export PATH; }
 
 # Minimal synthetic checkout following the repository conventions.
 make_kit() { # <checkout-dir>

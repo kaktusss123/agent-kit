@@ -9,9 +9,6 @@
  *   and never emitting `{}` which Antigravity parses as an empty decision).
  */
 import { readFileSync } from "node:fs";
-import { guardManagedWriteTarget } from "../extensions/task-workspace/guard.ts";
-import { resolveTaskRoot } from "../extensions/task-workspace/task-root.ts";
-import { stripShimFromPath } from "../extensions/task-workspace/cli.ts";
 
 type RecordValue = Record<string, unknown>;
 
@@ -63,7 +60,7 @@ function extractWritePath(args: RecordValue): string | undefined {
   return undefined;
 }
 
-export function decision(input: unknown, opts?: { taskRoot?: string }): RecordValue | null {
+export async function decision(input: unknown, opts?: { taskRoot?: string }): Promise<RecordValue | null> {
   try {
     if (!input || typeof input !== "object" || Array.isArray(input)) return null;
     const value = input as RecordValue;
@@ -72,19 +69,9 @@ export function decision(input: unknown, opts?: { taskRoot?: string }): RecordVa
     if (!toolCall || typeof toolCall !== "object") return null;
     const name = typeof toolCall.name === "string" ? toolCall.name : "";
     const args = (toolCall.args && typeof toolCall.args === "object" ? toolCall.args : {}) as RecordValue;
-    const cwd = typeof value.cwd === "string" && value.cwd ? value.cwd : process.cwd();
 
-    process.env.PATH = stripShimFromPath(process.env.PATH ?? "");
-
-    if (WRITE_TOOLS.has(name)) {
-      const target = extractWritePath(args);
-      if (!target) return null;
-      const taskRoot = opts?.taskRoot ?? resolveTaskRoot();
-      const verdict = guardManagedWriteTarget(target, cwd, { taskRoot });
-      if (verdict) return deny(verdict.reason);
-      return null;
-    }
-
+    // Fast path: run_command only inspects the command string, needing no
+    // git/guard/task-root imports or PATH probing.
     if (name === "run_command") {
       const cmd = typeof args.CommandLine === "string" ? args.CommandLine : "";
       if (cmd && NO_VERIFY_RE.test(withoutCheckpointData(cmd))) {
@@ -92,6 +79,30 @@ export function decision(input: unknown, opts?: { taskRoot?: string }): RecordVa
           "Blocked: raw `git ... --no-verify` bypasses pre-commit hooks. Commit through `agent-kit task commit` (hooks run); for a genuine external hook blocker, retry via `agent-kit task commit` with `deferred_hook` evidence.",
         );
       }
+      return null;
+    }
+
+    if (WRITE_TOOLS.has(name)) {
+      const target = extractWritePath(args);
+      if (!target) return null;
+      const cwd = typeof value.cwd === "string" && value.cwd ? value.cwd : process.cwd();
+      const [
+        { guardManagedWriteTarget },
+        { setGitExecutable },
+        { resolveTaskRoot },
+        { resolveGitOnPath, stripShimFromPath },
+      ] = await Promise.all([
+        import("../extensions/task-workspace/guard.ts"),
+        import("../extensions/task-workspace/git.ts"),
+        import("../extensions/task-workspace/task-root.ts"),
+        import("../extensions/task-workspace/shim-path.ts"),
+      ]);
+      const cleanPath = stripShimFromPath(process.env.PATH ?? "");
+      process.env.PATH = cleanPath;
+      setGitExecutable(resolveGitOnPath(cleanPath, cwd));
+      const taskRoot = opts?.taskRoot ?? resolveTaskRoot();
+      const verdict = guardManagedWriteTarget(target, cwd, { taskRoot });
+      if (verdict) return deny(verdict.reason);
       return null;
     }
 
@@ -116,7 +127,7 @@ if (isEntry) {
   try {
     const raw = readFileSync(0, "utf8");
     const parsed = raw.trim() ? JSON.parse(raw) : {};
-    const out = decision(parsed);
+    const out = await decision(parsed);
     if (out) process.stdout.write(JSON.stringify(out) + "\n");
   } catch {
     // Empty stdout = pass through without overriding permissions.

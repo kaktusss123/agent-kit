@@ -14,8 +14,8 @@
 import { execFileSync } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, posix } from "node:path";
-import { die, statOrNull } from "./io.mjs";
+import { dirname, basename, join, posix } from "node:path";
+import { die, lstatOrNull, resolveGitBinary, statOrNull } from "./io.mjs";
 
 export const HOSTS = ["pi", "claude-code", "codex", "antigravity"];
 
@@ -58,24 +58,37 @@ export function validateHosts(names) {
 // for tests and sandboxes and is taken verbatim, exactly as recorded sources
 // are compared against it.
 export function resolveRepository(script) {
-	const scriptDir = dirname(script);
-	let repo;
-	try {
-		repo = execFileSync("git", ["-C", scriptDir, "rev-parse", "--show-toplevel"], {
-			encoding: "utf8",
-			stdio: ["ignore", "pipe", "ignore"],
-		}).trim();
-	} catch {
-		repo = join(scriptDir, "..");
+	const override = process.env.AGENT_KIT_ROOT;
+	if (override) {
+		if (!statOrNull(override)?.isDirectory()) die(`repository root not found: ${override}`);
+		return override;
 	}
-	if (!repo) repo = join(scriptDir, "..");
+	const scriptDir = dirname(script);
+	const parent = join(scriptDir, "..");
+	let repo;
+	if (
+		!process.env.GIT_DIR &&
+		!process.env.GIT_WORK_TREE &&
+		basename(scriptDir) === "bin" &&
+		lstatOrNull(join(parent, ".git")) !== null
+	) {
+		repo = parent;
+	} else {
+		try {
+			repo = execFileSync(resolveGitBinary(), ["-C", scriptDir, "rev-parse", "--show-toplevel"], {
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "ignore"],
+			}).trim();
+		} catch {
+			repo = parent;
+		}
+	}
+	if (!repo) repo = parent;
 	try {
 		repo = realpathSync(repo);
 	} catch {
 		die(`repository root not found: ${repo}`);
 	}
-	const override = process.env.AGENT_KIT_ROOT;
-	if (override) repo = override;
 	if (!statOrNull(repo)?.isDirectory()) die(`repository root not found: ${repo}`);
 	return repo;
 }

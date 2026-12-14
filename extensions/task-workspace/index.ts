@@ -93,6 +93,7 @@ import {
 } from "./render.ts";
 import { resolveGitOnPath } from "./shim-path.ts";
 export { resolveGitOnPath } from "./shim-path.ts";
+import { setGitExecutable } from "./git.ts";
 
 function respond(result: Record<string, unknown>, details?: unknown): {
   content: { type: "text"; text: string }[];
@@ -217,6 +218,7 @@ function detailsFor(tool: string, result: Record<string, unknown>): unknown {
 }
 
 export default function (pi: ExtensionAPI): void {
+  setGitExecutable(resolveGitOnPath(process.env.PATH ?? "", process.cwd(), SHIM_DIR));
   // Task-root policy, owned by the task subsystem (see ./task-root):
   // AGENT_TASK_ROOT override, then the ~/.agent-kit/tasks default. Resolved
   // once per registration (production registers at startup, so the effective

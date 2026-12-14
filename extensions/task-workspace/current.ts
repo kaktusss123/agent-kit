@@ -28,8 +28,6 @@
 import { relative } from "node:path";
 import {
   findGitRoot,
-  getHeadFacts,
-  getUpstream,
   git,
   laneIdentity,
   linkedWorktreeFacts,
@@ -230,13 +228,11 @@ export async function readWorkspaceRepos(
   const linked = new Map<string, LinkedWorktreeFact>(
     facts.map((f) => [f.name, { path: f.path, commonDir: f.commonDir }]),
   );
-  const repos: CurrentRepo[] = [];
-  for (const [name, worktree] of linked) {
-    repos.push(
-      await readCurrentRepo(name, worktree.path, laneIdentity(name, linked), owners),
-    );
-  }
-  return repos;
+  return await Promise.all(
+    [...linked.entries()].map(([name, worktree]) =>
+      readCurrentRepo(name, worktree.path, laneIdentity(name, linked), owners),
+    ),
+  );
 }
 
 async function readCurrentRepo(
@@ -245,27 +241,64 @@ async function readCurrentRepo(
   identity: { kind: "canonical" | "lane"; slot: string | null },
   owners?: OwnersFor,
 ): Promise<CurrentRepo> {
-  const head = await getHeadFacts(path);
-  const status = await git(path, "status", "--porcelain=v2", "--no-renames");
-  const dirtyAvailable = status.ok;
-  const dirty = parseDirtyStatus(dirtyAvailable ? status.stdout : "");
-  const upstream = head.available && head.branch ? await getUpstream(path, head.branch) : null;
+  const status = await git(
+    path,
+    "--no-optional-locks",
+    "status",
+    "--porcelain=v2",
+    "--branch",
+    "--no-renames",
+    "--no-ahead-behind",
+  );
+  if (!status.ok) {
+    return {
+      name,
+      path,
+      kind: identity.kind,
+      slot: identity.slot,
+      classification: "MANAGED_TASK_WORKTREE",
+      branch: "",
+      detached: false,
+      headSha: null,
+      upstream: null,
+      dirty: { staged: [], unstaged: [], available: false },
+      gitAvailable: false,
+      owners: owners ? owners(path) : [],
+    };
+  }
+  let oid = "";
+  let headRef = "";
+  let upstream: string | null = null;
+  for (const line of status.stdout.split("\n")) {
+    if (!line.startsWith("# ")) continue;
+    const space = line.indexOf(" ", 2);
+    if (space < 0) continue;
+    const key = line.slice(2, space);
+    const value = line.slice(space + 1);
+    if (key === "branch.oid") oid = value;
+    else if (key === "branch.head") headRef = value;
+    else if (key === "branch.upstream") upstream = value || null;
+  }
+  const headAvailable = oid !== "" && oid !== "(initial)";
+  const detached = headAvailable && headRef === "(detached)";
+  const branch = headAvailable && !detached ? headRef : "";
+  const dirty = parseDirtyStatus(status.stdout);
   return {
     name,
     path,
     kind: identity.kind,
     slot: identity.slot,
     classification: "MANAGED_TASK_WORKTREE",
-    branch: head.branch,
-    detached: head.detached,
-    headSha: head.sha,
-    upstream,
+    branch,
+    detached,
+    headSha: headAvailable ? oid : null,
+    upstream: headAvailable && branch ? upstream : null,
     dirty: {
       staged: dirty.staged,
       unstaged: dirty.unstaged,
-      available: dirtyAvailable,
+      available: true,
     },
-    gitAvailable: head.available && dirtyAvailable,
+    gitAvailable: headAvailable,
     owners: owners ? owners(path) : [],
   };
 }

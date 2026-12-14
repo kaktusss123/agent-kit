@@ -522,15 +522,15 @@ run_snapshot
 pass
 
 # ==============================================================================
-# T4: node_modules is hardlinked from the previous current only; the checkout's
-# own node_modules is copied (a hardlink would let a later checkout change
-# mutate a published snapshot), and extensions are always a real copy
+# T4: node_modules is reused from the previous current only (APFS CoW clone on
+# macOS, hardlink on Linux/non-APFS); the checkout's own node_modules is copied
+# (never hardlinked so a later checkout change cannot mutate a published
+# snapshot), and extensions are always a real copy.
 #
-# The checkout file is replaced with a NEW inode before the second run:
-# otherwise "the same inode" would hold even if the second snapshot copied from
-# the checkout instead of the previous current.
+# The checkout file is replaced with a NEW inode and new content before the
+# second run, proving the second snapshot came from the previous current.
 
-new_test "T4 copy on first sync, hardlink only between snapshots"
+new_test "T4 copy on first sync, reuse only from previous snapshot"
 make_kit "$KIT"
 SHA1="$(head_sha)"
 run_snapshot
@@ -550,14 +550,72 @@ git_commit_all "$KIT" "next"
 SHA2="$(head_sha)"
 run_snapshot
 	assert_eq "$RC" 0 "second snapshot"
-	assert_eq "$(file_inode "$RELEASES/$SHA2/$PKG_REL")" "$INODE1" "node_modules hardlinked from the previous snapshot, not from the checkout"
+	if [ "$(file_inode "$RELEASES/$SHA2/$PKG_REL")" = "$(file_inode "$KIT/$PKG_REL")" ]; then
+		fail "node_modules must not share an inode with the mutable checkout"
+	fi
 	assert_grep "$RELEASES/$SHA2/$PKG_REL" 'pi-coding-agent"' "previous snapshot content, not the checkout's new content"
-	assert_eq "$(file_nlink "$RELEASES/$SHA2/$PKG_REL")" 2 "the two snapshots share the inode"
+	if [ "$(uname -s)" != "Darwin" ]; then
+		assert_eq "$(file_inode "$RELEASES/$SHA2/$PKG_REL")" "$INODE1" "node_modules hardlinked from the previous snapshot, not from the checkout"
+		assert_eq "$(file_nlink "$RELEASES/$SHA2/$PKG_REL")" 2 "the two snapshots share the inode"
+	fi
 	if [ "$(file_inode "$RELEASES/$SHA1/extensions/alpha/index.ts")" = \
 		"$(file_inode "$RELEASES/$SHA2/extensions/alpha/index.ts")" ]; then
 		fail "extensions must be a real copy, not a hardlink"
 	fi
 	assert_grep "$RELEASES/$SHA2/extensions/alpha/index.ts" '// next' "new extensions content"
+	assert_link "$RELEASES/current" "$SHA2" "current flipped"
+pass
+
+# T4b: pure-Node hardlink reuse path (Linux default and non-APFS fallback)
+new_test "T4b hardlink fallback shares inodes between published snapshots only"
+make_kit "$KIT"
+SHA1="$(head_sha)"
+AGENT_KIT_SNAPSHOT_NO_CLONEFILE=1 run_snapshot
+	assert_eq "$RC" 0 "first snapshot (fallback path)"
+INODE1="$(file_inode "$RELEASES/$SHA1/$PKG_REL")"
+	if [ "$(file_inode "$KIT/$PKG_REL")" = "$INODE1" ]; then
+		fail "the first snapshot must copy the checkout's node_modules, not hardlink it"
+	fi
+	assert_eq "$(file_nlink "$RELEASES/$SHA1/$PKG_REL")" 1 "the checkout keeps its own inode"
+printf 'export const pkg = "pi-coding-agent-v2"\n' >"$KIT/$PKG_REL.new"
+mv -f "$KIT/$PKG_REL.new" "$KIT/$PKG_REL"
+printf '\n// next\n' >>"$KIT/extensions/alpha/index.ts"
+git_commit_all "$KIT" "next"
+SHA2="$(head_sha)"
+AGENT_KIT_SNAPSHOT_NO_CLONEFILE=1 run_snapshot
+	assert_eq "$RC" 0 "second snapshot (fallback path)"
+	assert_eq "$(file_inode "$RELEASES/$SHA2/$PKG_REL")" "$INODE1" "node_modules hardlinked from the previous snapshot, not from the checkout"
+	assert_grep "$RELEASES/$SHA2/$PKG_REL" 'pi-coding-agent"' "previous snapshot content, not the checkout's new content"
+	assert_eq "$(file_nlink "$RELEASES/$SHA2/$PKG_REL")" 2 "the two snapshots share the inode"
+	assert_link "$RELEASES/current" "$SHA2" "current flipped"
+pass
+
+# T4c: nested symlinks inside a package directory (including relative file and
+# directory symlinks in a crowded .bin dir) are fully dereferenced so the
+# published snapshot holds zero symlinks and strict reuse succeeds.
+new_test "T4c nested symlinks inside node_modules are dereferenced cleanly"
+make_kit "$KIT"
+mkdir -p "$KIT/node_modules/@earendil-works/pi-coding-agent/node_modules/.bin"
+mkdir -p "$KIT/node_modules/@earendil-works/pi-coding-agent/node_modules/nested-pkg"
+printf 'export const nested = 1\n' >"$KIT/node_modules/@earendil-works/pi-coding-agent/node_modules/nested-pkg/cli.js"
+i=1
+while [ "$i" -le 40 ]; do
+	ln -s "../nested-pkg/cli.js" "$KIT/node_modules/@earendil-works/pi-coding-agent/node_modules/.bin/tool-$i"
+	i=$((i + 1))
+done
+ln -s "../nested-pkg" "$KIT/node_modules/@earendil-works/pi-coding-agent/node_modules/.bin/dir-link"
+SHA1="$(head_sha)"
+run_snapshot
+	assert_eq "$RC" 0 "first snapshot dereferences nested symlinks"
+	SYMLINKS="$(find "$RELEASES/$SHA1/node_modules" -type l | wc -l | tr -d ' ')"
+	assert_eq "$SYMLINKS" 0 "published snapshot node_modules holds zero symlinks"
+	assert_grep "$RELEASES/$SHA1/node_modules/@earendil-works/pi-coding-agent/node_modules/.bin/tool-40" 'nested = 1' "file symlink dereferenced"
+	assert_grep "$RELEASES/$SHA1/node_modules/@earendil-works/pi-coding-agent/node_modules/.bin/dir-link/cli.js" 'nested = 1' "dir symlink dereferenced"
+printf '\n// next\n' >>"$KIT/extensions/alpha/index.ts"
+git_commit_all "$KIT" "next"
+SHA2="$(head_sha)"
+run_snapshot
+	assert_eq "$RC" 0 "second snapshot strict reuse succeeds on dereferenced tree"
 	assert_link "$RELEASES/current" "$SHA2" "current flipped"
 pass
 
