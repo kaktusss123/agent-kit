@@ -17,7 +17,7 @@ Claude Code binding of the same deterministic core the Pi extension uses (`exten
 
 Output is one JSON object on stdout. Exit code 0 means the operation produced a meaningful status — including refusals such as `base_selection_required`, `remote_selection_required`, `branch_in_use`, which are answers, not failures. Exit code 1 is a tool error (`status: "error"`, `message`); exit code 2 is a usage error (bad JSON, missing required parameter) and nothing ran. The session cwd is the Bash cwd; pass absolute paths.
 
-Statuses, required reactions, and guarantees per operation: `references/task-workspace.md` (environment, `task_status`, `ensure_task_repo`, secondary lanes). Everything stated there holds for the CLI, because it is the same code.
+Statuses, required reactions, and guarantees per operation: `references/task-workspace.md` (environment, `task_status`, `ensure_task_repo`, secondary lanes, `teardown_task_repo`). Everything stated there holds for the CLI, because it is the same code.
 
 ## Mutation guard
 
