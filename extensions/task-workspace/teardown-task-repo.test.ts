@@ -7,6 +7,7 @@
  */
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -737,5 +738,162 @@ describe("remove_task_lane ownership guard", () => {
     );
     expect(removed.status).toBe("removed");
     expect(existsSync(lanePath)).toBe(false);
+  });
+});
+
+describe("pre-flight Git writeability guard", () => {
+  const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+
+  test("teardown refuses without deleting worktree files when .git, .git/worktrees, or branch ref dir is unwritable, then succeeds once writable", async (t) => {
+    if (isRoot) {
+      t.skip("root bypasses 0555 directory permissions");
+      return;
+    }
+    const taskRoot = tempDir("preflight-td-tasks");
+    const source = makeSourceRepo("preflight-td", []);
+    const ensured = await ensureTaskRepo(
+      { branch: "feat/preflight_td", source_path: source, base_ref: "main" },
+      source,
+      { taskRoot },
+    );
+    expect(ensured.status).toBe("created");
+    const wt = (ensured as { worktree: string }).worktree;
+    const gitDir = join(source, ".git");
+    const worktreesDir = join(gitDir, "worktrees");
+    const branchRefDir = join(gitDir, "refs", "heads", "feat");
+
+    // 1. Read-only .git/worktrees (mirrors sandbox EPERM on worktree admin dir).
+    chmodSync(worktreesDir, 0o555);
+    try {
+      const blocked = await teardownTaskRepo({ task: "feat/preflight_td" }, source, { taskRoot });
+      expect(blocked.status).toBe("error");
+      expect(existsSync(join(wt, "README.md"))).toBe(true);
+      expect(existsSync(join(wt, ".git"))).toBe(true);
+      expect(sh(source, "git", "branch", "--list", "feat/preflight_td")).not.toBe("");
+    } finally {
+      chmodSync(worktreesDir, 0o755);
+    }
+
+    // 2. Read-only .git root (blocks packed-refs.lock / admin writes).
+    chmodSync(gitDir, 0o555);
+    try {
+      const blocked = await teardownTaskRepo({ task: "feat/preflight_td" }, source, { taskRoot });
+      expect(blocked.status).toBe("error");
+      expect(existsSync(join(wt, "README.md"))).toBe(true);
+      expect(existsSync(join(wt, ".git"))).toBe(true);
+    } finally {
+      chmodSync(gitDir, 0o755);
+    }
+
+    // 3. Read-only loose ref parent dir (.git/refs/heads/feat) stops before removing worktree.
+    if (existsSync(branchRefDir)) {
+      chmodSync(branchRefDir, 0o555);
+      try {
+        const blocked = await teardownTaskRepo({ task: "feat/preflight_td" }, source, { taskRoot });
+        expect(blocked.status).toBe("error");
+        expect(existsSync(join(wt, "README.md"))).toBe(true);
+        expect(existsSync(join(wt, ".git"))).toBe(true);
+      } finally {
+        chmodSync(branchRefDir, 0o755);
+      }
+    }
+
+    // 4. Read-only logical guards (e.g. task_dirty) still run before writeability preflight.
+    writeFileSync(join(wt, "dirty-untracked.txt"), "wip\n");
+    chmodSync(gitDir, 0o555);
+    try {
+      const dirtyRes = await teardownTaskRepo({ task: "feat/preflight_td" }, source, { taskRoot });
+      expect(dirtyRes.status).toBe("task_dirty");
+    } finally {
+      chmodSync(gitDir, 0o755);
+      rmSync(join(wt, "dirty-untracked.txt"));
+    }
+
+    // 5. Read-only workspace dir stops before deleting any worktree.
+    const ws = taskWorkspacePath("feat/preflight_td", taskRoot);
+    chmodSync(ws, 0o555);
+    try {
+      const blockedWs = await teardownTaskRepo({ task: "feat/preflight_td" }, source, { taskRoot });
+      expect(blockedWs.status).toBe("error");
+      expect(existsSync(join(wt, "README.md"))).toBe(true);
+    } finally {
+      chmodSync(ws, 0o755);
+    }
+
+    // Once writable, rerun cleans worktree, branch, registration, and workspace cleanly with zero leftover probe files.
+    const ok = await teardownTaskRepo({ task: "feat/preflight_td" }, source, { taskRoot });
+    expect(ok.status).toBe("torn_down");
+    expect(existsSync(wt)).toBe(false);
+    expect(sh(source, "git", "branch", "--list", "feat/preflight_td")).toBe("");
+    expect(sh(source, "git", "worktree", "list", "--porcelain")).not.toContain(wt);
+    expect(readdirSync(gitDir).some((f) => f.startsWith(".agent-kit-write-probe-"))).toBe(false);
+    expect(readdirSync(taskRoot).some((f) => f.startsWith(".agent-kit-write-probe-"))).toBe(false);
+  });
+
+  test("multi-repo teardown leaves repo A untouched when repo B git admin dir is unwritable", async (t) => {
+    if (isRoot) {
+      t.skip("root bypasses 0555 directory permissions");
+      return;
+    }
+    const built = await buildMultiRepoWorkspace("preflight-multi");
+    const repoBWorktrees = join(built.repos.b.source, ".git", "worktrees");
+    chmodSync(repoBWorktrees, 0o555);
+    try {
+      const blocked = await teardownTaskRepo({ task: "task/multi" }, built.taskRoot, {
+        taskRoot: built.taskRoot,
+      });
+      expect(blocked.status).toBe("error");
+      // Neither repo A nor repo B lost any files or branches.
+      expect(existsSync(join(built.repos.a.canonical, "README.md"))).toBe(true);
+      expect(existsSync(join(built.repos.b.canonical, "README.md"))).toBe(true);
+      expect(sh(built.repos.a.source, "git", "branch", "--list", "task/multi")).not.toBe("");
+      expect(sh(built.repos.b.source, "git", "branch", "--list", "task/multi")).not.toBe("");
+    } finally {
+      chmodSync(repoBWorktrees, 0o755);
+    }
+    const ok = await teardownTaskRepo({ task: "task/multi" }, built.taskRoot, {
+      taskRoot: built.taskRoot,
+    });
+    expect(ok.status).toBe("torn_down");
+    expect(existsSync(built.workspace)).toBe(false);
+  });
+
+  test("remove_task_lane refuses without deleting lane files when .git/worktrees is unwritable, then succeeds once writable", async (t) => {
+    if (isRoot) {
+      t.skip("root bypasses 0555 directory permissions");
+      return;
+    }
+    const taskRoot = tempDir("preflight-lane-tasks");
+    const source = makeSourceRepo("preflight-lane", ["task/preflight", "feat/lane_ro"]);
+    const canonical = await ensureTaskRepo(
+      { branch: "task/preflight", source_path: source },
+      source,
+      { taskRoot },
+    );
+    expect(canonical.status).toBe("attached");
+    const lane = await ensureTaskRepo(
+      { branch: "feat/lane_ro", source_path: source, task: "task/preflight", slot: "ro" },
+      source,
+      { taskRoot },
+    );
+    expect(lane.status).toBe("attached");
+    const lanePath = (lane as { worktree: string }).worktree;
+    const worktreesDir = join(source, ".git", "worktrees");
+
+    chmodSync(worktreesDir, 0o555);
+    try {
+      const blocked = await removeTaskLane({ task: "task/preflight", path: lanePath }, source, { taskRoot });
+      expect(blocked.status).toBe("error");
+      expect(existsSync(join(lanePath, "README.md"))).toBe(true);
+      expect(existsSync(join(lanePath, ".git"))).toBe(true);
+      expect(sh(source, "git", "branch", "--list", "feat/lane_ro")).not.toBe("");
+    } finally {
+      chmodSync(worktreesDir, 0o755);
+    }
+
+    const ok = await removeTaskLane({ task: "task/preflight", path: lanePath }, source, { taskRoot });
+    expect(ok.status).toBe("removed");
+    expect(existsSync(lanePath)).toBe(false);
+    expect(sh(source, "git", "branch", "--list", "feat/lane_ro")).toBe("");
   });
 });

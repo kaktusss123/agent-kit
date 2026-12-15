@@ -8,13 +8,25 @@
  * result object; the host binding owns schemas, serialization, result
  * attachment (e.g. details), and error catching.
  */
+import { randomBytes } from "node:crypto";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { mkdir, readdir } from "node:fs/promises";
-import { existsSync, lstatSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import {
+  accessSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+} from "node:fs";
 import {
   checkBranchMerged,
   classifyPath,
-  commonDirFromPointer,
   computePatchScanFloor,
   couldBeDirOrSymlink,
   createPatchIdCache,
@@ -24,6 +36,7 @@ import {
   getLaneFacts,
   getRepoBranch,
   getRepoCommonDir,
+  getRepoGitDir,
   getRepoRootSummary,
   getRepoSha,
   getUpstream,
@@ -728,6 +741,30 @@ export async function removeTaskLane(
     };
   }
 
+  const laneCommonDir = linked.get(laneName)?.commonDir ?? null;
+  let laneGitDir: string | null = null;
+  try {
+    const ptr = resolveCommonDirFromPointer(target, readFileSync(join(target, ".git"), "utf-8"));
+    if (ptr.status === "ok") laneGitDir = ptr.gitdir;
+  } catch {
+    // Fall back to git CLI below.
+  }
+  if (!laneGitDir) laneGitDir = await getRepoGitDir(target);
+  if (laneCommonDir) {
+    const writeErr = verifyGitRemovalWritable(
+      [{ commonDir: laneCommonDir, gitdir: laneGitDir, worktreePath: target, branch: facts.branch }],
+      [workspace],
+    );
+    if (writeErr) {
+      return {
+        status: "error",
+        task: params.task,
+        path: writeErr.path,
+        message: writeErr.message,
+      };
+    }
+  }
+
   const remove = await git(controlPath, "worktree", "remove", target);
   if (!remove.ok) {
     return {
@@ -753,6 +790,132 @@ export async function removeTaskLane(
   };
 }
 
+// ─── Pre-flight Git writeability guard ──────────────────────────────────
+
+interface GitRemovalWriteTarget {
+  commonDir: string;
+  gitdir: string | null;
+  worktreePath: string;
+  branch: string;
+}
+
+function formatFsError(error: unknown): string {
+  const err = error as NodeJS.ErrnoException;
+  if (err && typeof err.message === "string" && err.message) {
+    return err.code && !err.message.startsWith(err.code) ? `${err.code}: ${err.message}` : err.message;
+  }
+  return String(error);
+}
+
+function isExistingDir(p: string): boolean {
+  try {
+    return statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function probeDirectoryWritable(dir: string): string | null {
+  const probe = join(
+    dir,
+    `.agent-kit-write-probe-${process.pid}-${randomBytes(6).toString("hex")}`,
+  );
+  let fd: number | null = null;
+  try {
+    fd = openSync(probe, "wx");
+    closeSync(fd);
+    fd = null;
+    unlinkSync(probe);
+    return null;
+  } catch (error) {
+    if (fd !== null) {
+      try { closeSync(fd); } catch {}
+      try { unlinkSync(probe); } catch {}
+    }
+    return formatFsError(error);
+  }
+}
+
+function checkDirectoryAccess(dir: string): string | null {
+  try {
+    accessSync(dir, fsConstants.W_OK);
+    return null;
+  } catch (error) {
+    return formatFsError(error);
+  }
+}
+
+/**
+ * Verify writeability of Git admin directories (`commonDir`, worktree `gitdir`,
+ * `worktrees/`, `refs/heads/...`, `reftable/`) and workspace paths BEFORE the
+ * first `git worktree remove`. `git worktree remove` deletes the working tree
+ * before unlinking `<commonDir>/worktrees/<id>`, so an `EPERM`/`EACCES` on
+ * `.git` (for example inside a terminal sandbox) would otherwise leave a
+ * half-deleted worktree and orphaned branch behind.
+ */
+function verifyGitRemovalWritable(
+  targets: readonly GitRemovalWriteTarget[],
+  extraProbeDirs: readonly string[],
+): { path: string; message: string } | null {
+  const probeDirs = new Set<string>();
+  const accessDirs = new Set<string>();
+
+  for (const dir of extraProbeDirs) {
+    if (dir) probeDirs.add(dir);
+  }
+  for (const t of targets) {
+    probeDirs.add(t.commonDir);
+    if (t.gitdir) {
+      probeDirs.add(t.gitdir);
+      accessDirs.add(dirname(t.gitdir));
+      const wtReftable = join(t.gitdir, "reftable");
+      if (isExistingDir(wtReftable)) accessDirs.add(wtReftable);
+    } else {
+      const worktreesDir = join(t.commonDir, "worktrees");
+      if (isExistingDir(worktreesDir)) accessDirs.add(worktreesDir);
+    }
+    // Guard with isExistingDir: Git 2.45+ reftable repos place a regular
+    // sentinel file at `<commonDir>/refs/heads`.
+    const refsHeads = join(t.commonDir, "refs", "heads");
+    if (isExistingDir(refsHeads)) {
+      accessDirs.add(refsHeads);
+      if (t.branch) {
+        let cur = dirname(join(refsHeads, t.branch));
+        while (cur.startsWith(refsHeads + "/")) {
+          if (isExistingDir(cur)) accessDirs.add(cur);
+          const parent = dirname(cur);
+          if (parent === cur) break;
+          cur = parent;
+        }
+      }
+    }
+    const reftableDir = join(t.commonDir, "reftable");
+    if (isExistingDir(reftableDir)) accessDirs.add(reftableDir);
+    accessDirs.add(t.worktreePath);
+  }
+
+  // Run zero-write access checks first so an unwritable subdir rejects without touching disk.
+  for (const dir of accessDirs) {
+    const err = checkDirectoryAccess(dir);
+    if (err) {
+      return {
+        path: dir,
+        message: `Refusing removal: cannot write ${dir} (${err}). Nothing was removed.`,
+      };
+    }
+  }
+  for (const dir of probeDirs) {
+    const err = probeDirectoryWritable(dir);
+    if (err) {
+      return {
+        path: dir,
+        message: `Refusing removal: cannot write ${dir} (${err}). Nothing was removed.`,
+      };
+    }
+  }
+  return null;
+}
+
 // ─── teardown_task_repo ──────────────────────────────────────────────
 
 interface TeardownWorktreeFact {
@@ -762,6 +925,7 @@ interface TeardownWorktreeFact {
   headSha: string;
   upstream: string | null;
   commonDir: string;
+  gitdir: string | null;
   dirty: DirtyState;
 }
 
@@ -844,13 +1008,15 @@ async function collectTeardownFacts(
 
   const inspected = await Promise.all(
     linkedCandidates.map(async ({ name, path: child, gitContent }) => {
-      const commonDir = commonDirFromPointer(child, gitContent) ?? (await getRepoCommonDir(child));
+      const ptr = resolveCommonDirFromPointer(child, gitContent);
+      const commonDir = ptr.status === "ok" ? ptr.commonDir : await getRepoCommonDir(child);
+      const gitdir = ptr.status === "ok" ? ptr.gitdir : await getRepoGitDir(child);
       const facts = await getWorktreeGitFacts(child);
-      return { name, path: child, commonDir, facts };
+      return { name, path: child, commonDir, gitdir, facts };
     }),
   );
 
-  for (const { name, path: child, commonDir, facts } of inspected) {
+  for (const { name, path: child, commonDir, gitdir, facts } of inspected) {
     if (!facts.branch || !commonDir) {
       unexpected.push(name);
       continue;
@@ -867,6 +1033,7 @@ async function collectTeardownFacts(
       headSha: facts.headSha,
       upstream: facts.upstream,
       commonDir,
+      gitdir,
       dirty: facts.dirty,
     });
     groups.set(commonDir, group);
@@ -1089,6 +1256,28 @@ export async function teardownTaskRepo(
       branches: unmerged,
       reason:
         "Refusing teardown: a task branch has commits not contained in its upstream or integration branches (checked via ancestor, squash patch-id, and per-commit patch-id matching). Push, merge, or delete the branch explicitly; nothing was removed.",
+    };
+  }
+
+  // 4b. Writeability pre-flight: prove Git admin dirs and workspace paths are
+  // writable BEFORE calling `git worktree remove` (which deletes the working
+  // tree before unlinking `<commonDir>/worktrees/<id>`).
+  const writeErr = verifyGitRemovalWritable(
+    allWorktrees.map((w) => ({
+      commonDir: w.commonDir,
+      gitdir: w.gitdir,
+      worktreePath: w.path,
+      branch: w.branch,
+    })),
+    [workspace, taskRoot],
+  );
+  if (writeErr) {
+    return {
+      status: "error",
+      task: params.task,
+      workspace,
+      path: writeErr.path,
+      message: writeErr.message,
     };
   }
 

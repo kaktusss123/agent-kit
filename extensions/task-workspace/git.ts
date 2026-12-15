@@ -454,6 +454,13 @@ export async function getRepoCommonDir(repoRoot: string): Promise<string | null>
     : null;
 }
 
+export async function getRepoGitDir(repoRoot: string): Promise<string | null> {
+  const result = await git(repoRoot, "rev-parse", "--git-dir");
+  return result.ok && result.stdout
+    ? realpath(resolve(repoRoot, result.stdout))
+    : null;
+}
+
 /** Strip the trailing line terminators Git itself strips from pointer files. */
 function pointerValue(content: string): string {
   return content.replace(/[\r\n]+$/, "");
