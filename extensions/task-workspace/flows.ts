@@ -21,6 +21,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  statSync,
   unlinkSync,
 } from "node:fs";
 import {
@@ -798,6 +799,22 @@ interface GitRemovalWriteTarget {
   branch: string;
 }
 
+function formatFsError(error: unknown): string {
+  const err = error as NodeJS.ErrnoException;
+  if (err && typeof err.message === "string" && err.message) {
+    return err.code && !err.message.startsWith(err.code) ? `${err.code}: ${err.message}` : err.message;
+  }
+  return String(error);
+}
+
+function isExistingDir(p: string): boolean {
+  try {
+    return statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 function probeDirectoryWritable(dir: string): string | null {
   const probe = join(
     dir,
@@ -815,8 +832,7 @@ function probeDirectoryWritable(dir: string): string | null {
       try { closeSync(fd); } catch {}
       try { unlinkSync(probe); } catch {}
     }
-    const err = error as NodeJS.ErrnoException;
-    return err.code ? `${err.code}: ${err.message}` : String(error);
+    return formatFsError(error);
   }
 }
 
@@ -825,8 +841,7 @@ function checkDirectoryAccess(dir: string): string | null {
     accessSync(dir, fsConstants.W_OK);
     return null;
   } catch (error) {
-    const err = error as NodeJS.ErrnoException;
-    return err.code ? `${err.code}: ${err.message}` : String(error);
+    return formatFsError(error);
   }
 }
 
@@ -853,17 +868,21 @@ function verifyGitRemovalWritable(
     if (t.gitdir) {
       probeDirs.add(t.gitdir);
       accessDirs.add(dirname(t.gitdir));
+      const wtReftable = join(t.gitdir, "reftable");
+      if (isExistingDir(wtReftable)) accessDirs.add(wtReftable);
     } else {
       const worktreesDir = join(t.commonDir, "worktrees");
-      if (existsSync(worktreesDir)) accessDirs.add(worktreesDir);
+      if (isExistingDir(worktreesDir)) accessDirs.add(worktreesDir);
     }
+    // Guard with isExistingDir: Git 2.45+ reftable repos place a regular
+    // sentinel file at `<commonDir>/refs/heads`.
     const refsHeads = join(t.commonDir, "refs", "heads");
-    if (existsSync(refsHeads)) {
+    if (isExistingDir(refsHeads)) {
       accessDirs.add(refsHeads);
       if (t.branch) {
         let cur = dirname(join(refsHeads, t.branch));
         while (cur.startsWith(refsHeads + "/")) {
-          if (existsSync(cur)) accessDirs.add(cur);
+          if (isExistingDir(cur)) accessDirs.add(cur);
           const parent = dirname(cur);
           if (parent === cur) break;
           cur = parent;
@@ -871,12 +890,13 @@ function verifyGitRemovalWritable(
       }
     }
     const reftableDir = join(t.commonDir, "reftable");
-    if (existsSync(reftableDir)) accessDirs.add(reftableDir);
+    if (isExistingDir(reftableDir)) accessDirs.add(reftableDir);
     accessDirs.add(t.worktreePath);
   }
 
-  for (const dir of probeDirs) {
-    const err = probeDirectoryWritable(dir);
+  // Run zero-write access checks first so an unwritable subdir rejects without touching disk.
+  for (const dir of accessDirs) {
+    const err = checkDirectoryAccess(dir);
     if (err) {
       return {
         path: dir,
@@ -884,8 +904,8 @@ function verifyGitRemovalWritable(
       };
     }
   }
-  for (const dir of accessDirs) {
-    const err = checkDirectoryAccess(dir);
+  for (const dir of probeDirs) {
+    const err = probeDirectoryWritable(dir);
     if (err) {
       return {
         path: dir,
