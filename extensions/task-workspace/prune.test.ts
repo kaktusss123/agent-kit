@@ -412,5 +412,24 @@ describe("pruneTaskWorkspaces", () => {
       { identity: "feat/with-extras", reason: "empty_workspace" },
     ]);
     expect(existsSync(join(ws, "dev", "state.db"))).toBe(true);
+
+    // A workspace with a corrupted regular `.git` file is kept as layout_rejected (not empty_workspace or torn_down).
+    const corruptEnsured = await ensureTaskRepo(
+      { branch: "feat/corrupt-git", source_path: source, base_ref: "main" },
+      source,
+      { taskRoot },
+    );
+    expect(corruptEnsured.status).toBe("created");
+    const corruptWt = (corruptEnsured as { worktree: string }).worktree;
+    const corruptWs = taskWorkspacePath("feat/corrupt-git", taskRoot);
+    writeFileSync(join(corruptWs, "SPEC.md"), "keep\n");
+    writeFileSync(join(corruptWt, ".git"), "");
+    const corruptPrune = await pruneTaskWorkspaces({ apply: true }, source, { taskRoot });
+    expect(corruptPrune.removed).toEqual([]);
+    const corruptKept = (corruptPrune.kept as { identity: string; reason: string }[]).find(
+      (k) => k.identity === "feat/corrupt-git",
+    );
+    expect(corruptKept?.reason).toBe("layout_rejected");
+    expect(existsSync(join(corruptWs, "SPEC.md"))).toBe(true);
   });
 });
