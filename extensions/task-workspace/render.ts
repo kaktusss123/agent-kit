@@ -352,6 +352,10 @@ export function renderTeardownTaskRepoResult(
 			if (typeof d.task === "string" && d.task) segments.push(theme.fg("muted", forDisplay(d.task)));
 			const repos = Array.isArray(d.repos) ? d.repos.length : 0;
 			segments.push(theme.fg("dim", `${repos} ${repos === 1 ? "repo" : "repos"}`));
+			const preserved = Array.isArray(d.preserved) ? d.preserved.length : 0;
+			if (preserved > 0) {
+				segments.push(theme.fg("warning", `kept ${preserved} unmanaged`));
+			}
 			return oneLine(segments, theme);
 		}
 	}
