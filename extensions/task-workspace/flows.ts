@@ -20,7 +20,7 @@ import {
   openSync,
   readFileSync,
   readdirSync,
-  rmSync,
+  rmdirSync,
   statSync,
   unlinkSync,
 } from "node:fs";
@@ -934,11 +934,7 @@ interface TeardownRepoGroup {
   worktrees: TeardownWorktreeFact[];
 }
 
-/** Enumerate the linked worktrees directly inside a task workspace and
- *  group them by their git common dir. Returns a refusal result when the
- *  layout is not one ensure_task_repo could have produced (real nested
- *  repositories, unexpected directories, or a common dir inside the
- *  workspace — none of these may be deleted by a runtime flow). */
+/** Check whether a dirent is a real directory (never following symlinks). */
 function isDirentDirectory(
   parentDir: string,
   entry: {
@@ -962,15 +958,80 @@ function isDirentDirectory(
   }
 }
 
+/** Check whether a dirent is a real regular file (never following symlinks). */
+function isDirentRegularFile(
+  parentDir: string,
+  entry: {
+    name: string;
+    isDirectory(): boolean;
+    isSymbolicLink(): boolean;
+    isFile(): boolean;
+    isFIFO(): boolean;
+    isSocket(): boolean;
+    isBlockDevice(): boolean;
+    isCharacterDevice(): boolean;
+  },
+): boolean {
+  if (entry.isFile()) return true;
+  if (entry.isSymbolicLink() || entry.isDirectory()) return false;
+  if (entry.isFIFO() || entry.isSocket() || entry.isBlockDevice() || entry.isCharacterDevice()) {
+    return false;
+  }
+  // DT_UNKNOWN fallback (Linux XFS ftype=0, NFS, FUSE): never follow symlinks.
+  try {
+    return lstatSync(join(parentDir, entry.name)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isKnownTaskArtifactFile(name: string): boolean {
+  return (
+    name === "SPEC.md" ||
+    name === "RESEARCH.md" ||
+    /^ADR-.+\.md$/.test(name) ||
+    (!name.startsWith(".") && name.endsWith(".log") && name.length > 4)
+  );
+}
+
+function isKnownSpecFile(name: string): boolean {
+  return !name.startsWith(".") && name.endsWith(".md") && name.length > 3;
+}
+
+/** Check whether a path is a real directory without following symlinks. */
+function inspectRealDirectory(p: string): "dir" | "missing" | "other" {
+  try {
+    return lstatSync(p).isDirectory() ? "dir" : "other";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT" ? "missing" : "other";
+  }
+}
+
+/** Enumerate the linked worktrees directly inside a task workspace and
+ *  group them by their git common dir, classifying recognized task artifacts
+ *  versus unmanaged files/directories that teardown must preserve untouched.
+ *  Returns a fail-closed refusal only when the workspace cannot be read or
+ *  contains a genuine Git layout hazard (a broken/detached linked worktree
+ *  or a git common dir inside the workspace). */
 async function collectTeardownFacts(
   workspace: string,
-): Promise<{ ok: true; groups: Map<string, TeardownRepoGroup>; artifacts: string[] } | { ok: false; refusal: Record<string, unknown> }> {
+): Promise<
+  | {
+      ok: true;
+      groups: Map<string, TeardownRepoGroup>;
+      artifacts: string[];
+      preserved: string[];
+      hasRemovableSpecsDir: boolean;
+    }
+  | { ok: false; refusal: Record<string, unknown> }
+> {
   const groups = new Map<string, TeardownRepoGroup>();
   const artifacts: string[] = [];
-  const unexpected: string[] = [];
-  const nestedRepos: string[] = [];
+  const preserved: string[] = [];
+  const brokenWorktrees: string[] = [];
   const badCommon: string[] = [];
   const linkedCandidates: { name: string; path: string; gitContent: string }[] = [];
+  let hasRemovableSpecsDir = false;
   let dirEntries;
   try {
     dirEntries = readdirSync(workspace, { withFileTypes: true });
@@ -979,8 +1040,7 @@ async function collectTeardownFacts(
       ok: false,
       refusal: {
         status: "workspace_layout_rejected",
-        nestedRepositories: [],
-        unexpectedDirectories: [],
+        brokenWorktrees: [],
         commonDirInsideWorkspace: [],
         reason: `Refusing teardown: cannot read workspace directory ${workspace}: ${(error as Error).message}`,
       },
@@ -989,21 +1049,74 @@ async function collectTeardownFacts(
   for (const entry of dirEntries) {
     const child = join(workspace, entry.name);
     if (!isDirentDirectory(workspace, entry)) {
-      artifacts.push(entry.name);
+      if (isDirentRegularFile(workspace, entry) && isKnownTaskArtifactFile(entry.name)) {
+        artifacts.push(entry.name);
+      } else {
+        preserved.push(entry.name);
+      }
       continue;
     }
-    let gitContent = "";
+    const gitPath = join(child, ".git");
+    let gitStat: ReturnType<typeof lstatSync> | null = null;
     try {
-      gitContent = readFileSync(join(child, ".git"), "utf-8");
-    } catch {
-      gitContent = "";
+      // Linked worktrees always have a regular `.git` pointer file; never follow symlinks.
+      gitStat = lstatSync(gitPath);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        // Cannot inspect `.git` (for example an unsearchable 0o000 child dir):
+        // fail closed instead of assuming the directory is unmanaged.
+        brokenWorktrees.push(entry.name);
+        continue;
+      }
     }
-    if (!gitContent.startsWith("gitdir:")) {
-      if (existsSync(join(child, ".git"))) nestedRepos.push(entry.name);
-      else unexpected.push(entry.name);
+    if (gitStat !== null) {
+      if (gitStat.isFile()) {
+        let gitContent: string;
+        try {
+          gitContent = readFileSync(gitPath, "utf-8");
+        } catch {
+          brokenWorktrees.push(entry.name);
+          continue;
+        }
+        if (gitContent.startsWith("gitdir:")) {
+          linkedCandidates.push({ name: entry.name, path: child, gitContent });
+        } else {
+          // A regular `.git` file is a linked-worktree pointer (standalone repos use `.git/`):
+          // corrupted or truncated pointers must fail closed instead of being skipped.
+          brokenWorktrees.push(entry.name);
+        }
+        continue;
+      }
+      // Standalone nested repo (`.git/` directory) or non-file `.git` entry (e.g. symlink):
+      // preserve untouched and never enter the `specs` artifact branch.
+      preserved.push(entry.name);
       continue;
     }
-    linkedCandidates.push({ name: entry.name, path: child, gitContent });
+    if (entry.name === "specs") {
+      let specEntries;
+      try {
+        specEntries = readdirSync(child, { withFileTypes: true });
+      } catch {
+        preserved.push(entry.name);
+        continue;
+      }
+      let specsHasPreserved = false;
+      for (const sub of specEntries) {
+        if (isDirentRegularFile(child, sub) && isKnownSpecFile(sub.name)) {
+          artifacts.push(`specs/${sub.name}`);
+        } else {
+          preserved.push(`specs/${sub.name}`);
+          specsHasPreserved = true;
+        }
+      }
+      if (!specsHasPreserved) {
+        hasRemovableSpecsDir = true;
+      }
+      continue;
+    }
+    // Unmanaged directory is preserved untouched.
+    preserved.push(entry.name);
   }
 
   const inspected = await Promise.all(
@@ -1018,7 +1131,7 @@ async function collectTeardownFacts(
 
   for (const { name, path: child, commonDir, gitdir, facts } of inspected) {
     if (!facts.branch || !commonDir) {
-      unexpected.push(name);
+      brokenWorktrees.push(name);
       continue;
     }
     if (commonDir === workspace || commonDir.startsWith(workspace + "/")) {
@@ -1038,20 +1151,25 @@ async function collectTeardownFacts(
     });
     groups.set(commonDir, group);
   }
-  if (nestedRepos.length > 0 || unexpected.length > 0 || badCommon.length > 0) {
+  if (brokenWorktrees.length > 0 || badCommon.length > 0) {
     return {
       ok: false,
       refusal: {
         status: "workspace_layout_rejected",
-        nestedRepositories: nestedRepos,
-        unexpectedDirectories: unexpected,
-        commonDirInsideWorkspace: badCommon,
+        brokenWorktrees: brokenWorktrees.sort(),
+        commonDirInsideWorkspace: badCommon.sort(),
         reason:
-          "Refusing teardown: the workspace contains entries ensure_task_repo does not create (a nested real repository, an unexpected directory, or a git common dir inside the workspace). Inspect and clean them manually; the runtime never deletes what it did not create.",
+          "Refusing teardown: the workspace contains a broken, detached, or unreadable linked worktree or a git common dir inside the workspace. Inspect and resolve it manually; nothing was removed.",
       },
     };
   }
-  return { ok: true, groups, artifacts };
+  return {
+    ok: true,
+    groups,
+    artifacts: artifacts.sort(),
+    preserved: preserved.sort(),
+    hasRemovableSpecsDir,
+  };
 }
 
 export async function teardownTaskRepo(
@@ -1093,10 +1211,11 @@ export async function teardownTaskRepo(
     };
   }
 
-  // 1. Inventory: all linked worktrees grouped per repo, plus artifact files.
+  // 1. Inventory: all linked worktrees grouped per repo, recognized task artifacts,
+  // and unmanaged entries to preserve untouched.
   const inventory = await collectTeardownFacts(workspace);
   if (!inventory.ok) return inventory.refusal;
-  const { groups, artifacts } = inventory;
+  const { groups, artifacts, preserved, hasRemovableSpecsDir } = inventory;
   const allWorktrees = [...groups.values()].flatMap((g) => g.worktrees);
 
   // 1b. Protected-branch guard (symmetric with ensure_task_repo): never delete
@@ -1262,15 +1381,40 @@ export async function teardownTaskRepo(
   // 4b. Writeability pre-flight: prove Git admin dirs and workspace paths are
   // writable BEFORE calling `git worktree remove` (which deletes the working
   // tree before unlinking `<commonDir>/worktrees/<id>`).
-  const writeErr = verifyGitRemovalWritable(
-    allWorktrees.map((w) => ({
-      commonDir: w.commonDir,
-      gitdir: w.gitdir,
-      worktreePath: w.path,
-      branch: w.branch,
-    })),
-    [workspace, taskRoot],
-  );
+  const extraDirs: string[] = [];
+  if (allWorktrees.length > 0 || artifacts.length > 0 || hasRemovableSpecsDir) {
+    extraDirs.push(workspace);
+  }
+  if (preserved.length === 0) {
+    extraDirs.push(taskRoot);
+  }
+  const specsDir = join(workspace, "specs");
+  if (artifacts.some((a) => a.startsWith("specs/"))) {
+    // Re-verify `specs` is still a real directory before probing writeability so a
+    // concurrently swapped symlink can never be probed outside the workspace.
+    if (inspectRealDirectory(specsDir) !== "dir") {
+      return {
+        status: "error",
+        task: params.task,
+        workspace,
+        path: specsDir,
+        message: `Refusing removal: ${specsDir} is no longer a real directory. Nothing was removed.`,
+      };
+    }
+    extraDirs.push(specsDir);
+  }
+  const writeErr =
+    allWorktrees.length > 0 || extraDirs.length > 0
+      ? verifyGitRemovalWritable(
+          allWorktrees.map((w) => ({
+            commonDir: w.commonDir,
+            gitdir: w.gitdir,
+            worktreePath: w.path,
+            branch: w.branch,
+          })),
+          extraDirs,
+        )
+      : null;
   if (writeErr) {
     return {
       status: "error",
@@ -1372,9 +1516,84 @@ export async function teardownTaskRepo(
     });
   }
 
-  // 6. Clean the task root metadata directory — every guard has passed and
-  // every worktree is unregistered, so only artifact files remain inside.
-  rmSync(workspace, { recursive: true, force: true });
+  // 6. Clean ONLY recognized task artifacts and remove empty directories
+  // (never recursive `rm -rf`). Unmanaged files, symlinks, and directories
+  // stay untouched in the workspace and are reported in `preserved`.
+  const removedArtifacts: string[] = [];
+  const remainingPreserved = new Set<string>(preserved);
+  for (const rel of artifacts) {
+    if (rel.startsWith("specs/")) {
+      const specsState = inspectRealDirectory(specsDir);
+      if (specsState !== "dir") {
+        // Never follow a `specs` symlink swapped in after inventory.
+        if (specsState === "other") remainingPreserved.add("specs");
+        continue;
+      }
+    }
+    const target = join(workspace, rel);
+    try {
+      // Re-verify regular file immediately before unlink (never follow symlinks).
+      if (!lstatSync(target).isFile()) {
+        remainingPreserved.add(rel);
+        continue;
+      }
+      unlinkSync(target);
+      removedArtifacts.push(rel);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        remainingPreserved.add(rel);
+      }
+    }
+  }
+  if (hasRemovableSpecsDir) {
+    const specsState = inspectRealDirectory(specsDir);
+    if (specsState === "other") {
+      remainingPreserved.add("specs");
+    } else if (specsState === "dir") {
+      try {
+        rmdirSync(specsDir);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (code !== "ENOENT") {
+          let recorded = false;
+          if (inspectRealDirectory(specsDir) === "dir") {
+            try {
+              for (const sub of readdirSync(specsDir)) {
+                remainingPreserved.add(`specs/${sub}`);
+                recorded = true;
+              }
+            } catch {
+              // Fall through to record `"specs"` itself below.
+            }
+          }
+          if (!recorded) {
+            remainingPreserved.add("specs");
+          }
+        }
+      }
+    }
+  }
+
+  let workspaceRemoved = false;
+  if (remainingPreserved.size === 0) {
+    try {
+      rmdirSync(workspace);
+      workspaceRemoved = true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT") {
+        workspaceRemoved = true;
+      } else {
+        try {
+          for (const left of readdirSync(workspace)) {
+            remainingPreserved.add(left);
+          }
+        } catch {
+          // Leave workspaceRemoved = false.
+        }
+      }
+    }
+  }
   // Ownership records of the removed worktrees: provably dead by the guard
   // above, so they carry no ownership anymore.
   for (const w of allWorktrees) removeDeadOwnerRecord(taskRoot, realpath(w.path));
@@ -1383,8 +1602,10 @@ export async function teardownTaskRepo(
     status: "torn_down",
     task: params.task,
     workspace,
+    workspaceRemoved,
     repos: tornDown,
-    artifacts,
+    artifacts: removedArtifacts.sort(),
+    preserved: [...remainingPreserved].sort(),
   };
 }
 
@@ -1418,6 +1639,7 @@ interface PruneCandidate {
   category: "merged" | "upstream_gone";
   worktrees: PruneWorktreeSummary[];
   artifacts: string[];
+  preserved: string[];
 }
 
 interface PruneKept {
@@ -1528,6 +1750,7 @@ export async function pruneTaskWorkspaces(
         groups: Map<string, TeardownRepoGroup>;
         allWorktrees: TeardownWorktreeFact[];
         artifacts: string[];
+        preserved: string[];
       };
 
   const workspaceMayMatchScope = (workspace: string, targetCommonDir: string): "match" | "fallback" | "none" => {
@@ -1623,6 +1846,7 @@ export async function pruneTaskWorkspaces(
         groups: inventory.groups,
         allWorktrees,
         artifacts: inventory.artifacts,
+        preserved: inventory.preserved,
       };
     },
   );
@@ -1699,7 +1923,7 @@ export async function pruneTaskWorkspaces(
     PRUNE_SCAN_CONCURRENCY,
     async (entry): Promise<Evaluated> => {
       if (entry.kind !== "candidate") return entry;
-      const { key, identity, workspace, groups, allWorktrees, artifacts } = entry;
+      const { key, identity, workspace, groups, allWorktrees, artifacts, preserved } = entry;
 
       // 1. Dirty guard.
       const dirty = allWorktrees.filter(
@@ -1834,6 +2058,7 @@ export async function pruneTaskWorkspaces(
           category: hasGone ? "upstream_gone" : "merged",
           worktrees: wtSummaries,
           artifacts,
+          preserved,
         },
       };
     },
@@ -1850,7 +2075,15 @@ export async function pruneTaskWorkspaces(
   }
 
   const eligible = includeGone ? [...merged, ...upstreamGone] : [...merged];
-  const removed: { key: string; identity: string; workspace: string; category: "merged" | "upstream_gone"; repos: unknown }[] = [];
+  const removed: {
+    key: string;
+    identity: string;
+    workspace: string;
+    workspaceRemoved: boolean;
+    category: "merged" | "upstream_gone";
+    repos: unknown;
+    preserved: string[];
+  }[] = [];
   const failed: { key: string; identity: string; workspace: string; category: "merged" | "upstream_gone"; result: Record<string, unknown> }[] = [];
 
   if (apply) {
@@ -1868,12 +2101,19 @@ export async function pruneTaskWorkspaces(
         patchIdCache,
       });
       if (res.status === "torn_down") {
+        const done = res as {
+          repos: unknown;
+          workspaceRemoved?: boolean;
+          preserved?: string[];
+        };
         removed.push({
           key: candidate.key,
           identity: candidate.identity,
           workspace: candidate.workspace,
+          workspaceRemoved: done.workspaceRemoved === true,
           category: candidate.category,
-          repos: (res as { repos: unknown }).repos,
+          repos: done.repos,
+          preserved: done.preserved ?? [],
         });
       } else {
         failed.push({

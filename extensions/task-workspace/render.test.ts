@@ -11,6 +11,8 @@ import {
 	renderRemoveTaskLaneResult,
 	renderTaskStatusCall,
 	renderTaskStatusResult,
+	renderTeardownTaskRepoCall,
+	renderTeardownTaskRepoResult,
 	type TaskStatusResultLike,
 	type ToolResultLike,
 } from "./render.ts";
@@ -427,5 +429,57 @@ describe("renderCheckpointCommitResult", () => {
 		expect(out).toContain("/t/feat_x/agent-kit");
 		expect(out).toContain("fix: " + "m".repeat(55) + "…"); // 60-char cap including the prefix
 		expect(out).not.toContain("m".repeat(56) + "…");
+	});
+});
+
+describe("renderTeardownTaskRepoResult", () => {
+	test("torn_down renders repo count and omits preserved note when empty", () => {
+		const out = lines(
+			renderTeardownTaskRepoResult(
+				{
+					...textResult("{}"),
+					details: {
+						status: "torn_down",
+						task: "feat/x",
+						workspaceRemoved: true,
+						repos: [{ repo: "/r" }],
+						artifacts: ["SPEC.md"],
+						preserved: [],
+					},
+				},
+				NO_OPTIONS,
+				theme,
+			),
+		);
+		expect(out).toContain("[success]✓ torn down[/success]");
+		expect(out).toContain("feat/x");
+		expect(out).toContain("1 repo");
+		expect(out).not.toContain("unmanaged");
+	});
+
+	test("torn_down shows preserved count in warning tone when unmanaged entries remain", () => {
+		const out = lines(
+			renderTeardownTaskRepoResult(
+				{
+					...textResult("{}"),
+					details: {
+						status: "torn_down",
+						task: "feat/x",
+						workspaceRemoved: false,
+						repos: [{ repo: "/r" }, { repo: "/r2" }],
+						artifacts: [],
+						preserved: ["dev", "ui-probe"],
+					},
+				},
+				NO_OPTIONS,
+				theme,
+			),
+		);
+		expect(out).toContain("2 repos");
+		expect(out).toContain("[warning]kept 2 unmanaged[/warning]");
+	});
+
+	test("call preview shows task identity", () => {
+		expect(lines(renderTeardownTaskRepoCall({ task: "feat/x" }, theme))).toContain("feat/x");
 	});
 });

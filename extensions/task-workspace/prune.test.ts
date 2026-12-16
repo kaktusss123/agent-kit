@@ -325,14 +325,14 @@ describe("pruneTaskWorkspaces", () => {
     const protWt = (protEnsured as { worktree: string }).worktree;
     sh(protWt, "git", "checkout", "-q", "main");
 
-    // 4. Definite in-scope workspace with unexpected sibling directory -> kept as layout_rejected even with --path!
+    // 4. Definite in-scope workspace with a detached/broken linked worktree -> kept as layout_rejected even with --path!
     const badLayoutEnsured = await ensureTaskRepo(
       { branch: "feat/bad-layout", source_path: localRepo, base_ref: "main" },
       localRepo,
       { taskRoot },
     );
     expect(badLayoutEnsured.status).toBe("created");
-    mkdirSync(join(taskWorkspacePath("feat/bad-layout", taskRoot), "extra-unmanaged-dir"), { recursive: true });
+    sh((badLayoutEnsured as { worktree: string }).worktree, "git", "checkout", "-q", "--detach");
 
     // 5. Merged branch also checked out in an external worktree -> kept as branch_in_use.
     const inUseEnsured = await ensureTaskRepo(
@@ -361,5 +361,75 @@ describe("pruneTaskWorkspaces", () => {
     // Protected branch `main` and all kept workspaces remain untouched.
     expect(existsSync(protWt)).toBe(true);
     expect(sh(localRepo, "git", "branch", "--list", "main")).not.toBe("");
+  });
+
+  test("prunes merged worktree and known artifacts while preserving unmanaged files and dirs, then skips empty workspace on rerun", async () => {
+    const taskRoot = tempDir("prune-preserve-tasks");
+    const { source, forge } = makeRemoteRepo("prune-preserve");
+
+    const wt = await createCommittedTask(taskRoot, source, "feat/with-extras", "x.txt", "x\n");
+    sh(forge, "git", "fetch", "-q", "origin");
+    sh(forge, "git", "merge", "--squash", "-q", "origin/feat/with-extras");
+    sh(forge, "git", "commit", "-qm", "squash with-extras");
+    sh(forge, "git", "push", "-q", "origin", "main");
+    sh(forge, "git", "push", "-q", "origin", "--delete", "feat/with-extras");
+    sh(source, "git", "fetch", "-q", "--prune", "origin");
+
+    const ws = taskWorkspacePath("feat/with-extras", taskRoot);
+    writeFileSync(join(ws, "SPEC.md"), "spec\n");
+    writeFileSync(join(ws, "run.log"), "log\n");
+    writeFileSync(join(ws, "notes.txt"), "keep\n");
+    mkdirSync(join(ws, "dev"), { recursive: true });
+    writeFileSync(join(ws, "dev", "state.db"), "db\n");
+
+    const dry = await pruneTaskWorkspaces({}, source, { taskRoot });
+    expect(dry.merged).toHaveLength(1);
+    expect((dry.merged as { artifacts: string[]; preserved: string[] }[])[0]).toMatchObject({
+      artifacts: ["SPEC.md", "run.log"],
+      preserved: ["dev", "notes.txt"],
+    });
+
+    const applied = await pruneTaskWorkspaces({ apply: true }, source, { taskRoot });
+    expect(applied.failed).toEqual([]);
+    expect((applied.removed as { identity: string; workspaceRemoved: boolean; preserved: string[] }[])).toMatchObject([
+      {
+        identity: "feat/with-extras",
+        workspaceRemoved: false,
+        preserved: ["dev", "notes.txt"],
+      },
+    ]);
+    expect(existsSync(wt)).toBe(false);
+    expect(sh(source, "git", "branch", "--list", "feat/with-extras")).toBe("");
+    expect(existsSync(join(ws, "SPEC.md"))).toBe(false);
+    expect(existsSync(join(ws, "run.log"))).toBe(false);
+    expect(existsSync(join(ws, "notes.txt"))).toBe(true);
+    expect(existsSync(join(ws, "dev", "state.db"))).toBe(true);
+
+    // Second prune sees no worktrees left and leaves the remaining directory alone as empty_workspace.
+    const rerun = await pruneTaskWorkspaces({ apply: true }, source, { taskRoot });
+    expect(rerun.removed).toEqual([]);
+    expect((rerun.kept as { identity: string; reason: string }[])).toMatchObject([
+      { identity: "feat/with-extras", reason: "empty_workspace" },
+    ]);
+    expect(existsSync(join(ws, "dev", "state.db"))).toBe(true);
+
+    // A workspace with a corrupted regular `.git` file is kept as layout_rejected (not empty_workspace or torn_down).
+    const corruptEnsured = await ensureTaskRepo(
+      { branch: "feat/corrupt-git", source_path: source, base_ref: "main" },
+      source,
+      { taskRoot },
+    );
+    expect(corruptEnsured.status).toBe("created");
+    const corruptWt = (corruptEnsured as { worktree: string }).worktree;
+    const corruptWs = taskWorkspacePath("feat/corrupt-git", taskRoot);
+    writeFileSync(join(corruptWs, "SPEC.md"), "keep\n");
+    writeFileSync(join(corruptWt, ".git"), "");
+    const corruptPrune = await pruneTaskWorkspaces({ apply: true }, source, { taskRoot });
+    expect(corruptPrune.removed).toEqual([]);
+    const corruptKept = (corruptPrune.kept as { identity: string; reason: string }[]).find(
+      (k) => k.identity === "feat/corrupt-git",
+    );
+    expect(corruptKept?.reason).toBe("layout_rejected");
+    expect(existsSync(join(corruptWs, "SPEC.md"))).toBe(true);
   });
 });

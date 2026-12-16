@@ -9,11 +9,14 @@ import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -219,29 +222,122 @@ describe("teardown_task_repo guards", () => {
     expect(existsSync(built.repos.a.canonical)).toBe(true);
   });
 
-  test("refuses a workspace layout ensure_task_repo does not create", async () => {
-    const built = await buildMultiRepoWorkspace("layout");
-    const nested = join(built.workspace, "someone-elses-clone");
+  test("refuses broken/detached linked worktrees and git common dirs inside the workspace", async () => {
+    const builtDetached = await buildMultiRepoWorkspace("layout-detached");
+    sh(builtDetached.repos.a.canonical, "git", "checkout", "-q", "--detach");
+
+    const rDetached = await teardownTaskRepo({ task: "task/multi" }, builtDetached.taskRoot, {
+      taskRoot: builtDetached.taskRoot,
+    });
+    expect(rDetached.status).toBe("workspace_layout_rejected");
+    expect((rDetached as { brokenWorktrees: string[] }).brokenWorktrees).toEqual(["src"]);
+    expect((rDetached as { commonDirInsideWorkspace: string[] }).commonDirInsideWorkspace).toEqual([]);
+    expect(existsSync(builtDetached.repos.a.canonical)).toBe(true);
+    expect(existsSync(builtDetached.repos.b.canonical)).toBe(true);
+
+    // Linked worktree whose git common dir lives inside the task workspace itself.
+    const builtCommon = await buildMultiRepoWorkspace("layout-common");
+    const nested = join(builtCommon.workspace, "nested-repo");
     mkdirSync(nested, { recursive: true });
     sh(nested, "git", "init", "-q", "-b", "main");
+    sh(nested, "git", "config", "user.email", "test@example.invalid");
+    sh(nested, "git", "config", "user.name", "Test");
+    writeFileSync(join(nested, "a.txt"), "a\n");
+    sh(nested, "git", "add", "a.txt");
+    sh(nested, "git", "commit", "-qm", "init");
+    const innerWt = join(builtCommon.workspace, "linked-in-ws");
+    sh(nested, "git", "worktree", "add", "-q", "-b", "feat/inner", innerWt);
 
-    const r = await teardownTaskRepo({ task: "task/multi" }, built.taskRoot, {
-      taskRoot: built.taskRoot,
+    const rCommon = await teardownTaskRepo({ task: "task/multi" }, builtCommon.taskRoot, {
+      taskRoot: builtCommon.taskRoot,
     });
-
-    expect(r.status).toBe("workspace_layout_rejected");
-    expect((r as { nestedRepositories: string[] }).nestedRepositories).toEqual([
-      "someone-elses-clone",
+    expect(rCommon.status).toBe("workspace_layout_rejected");
+    expect((rCommon as { commonDirInsideWorkspace: string[] }).commonDirInsideWorkspace).toEqual([
+      "linked-in-ws",
     ]);
-    expect(existsSync(built.workspace)).toBe(true);
+    expect(existsSync(builtCommon.repos.a.canonical)).toBe(true);
+    expect(existsSync(builtCommon.repos.b.canonical)).toBe(true);
+  });
+
+  test("refuses corrupted or unreadable .git pointer files and unsearchable child dirs", async (t) => {
+    const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+
+    // 1. Corrupted/truncated regular `.git` file inside a worktree must fail closed.
+    const builtCorrupt = await buildMultiRepoWorkspace("layout-corrupt-git");
+    writeFileSync(join(builtCorrupt.workspace, "SPEC.md"), "spec\n");
+    writeFileSync(join(builtCorrupt.repos.a.canonical, ".git"), "corrupted-pointer\n");
+
+    const rCorrupt = await teardownTaskRepo({ task: "task/multi" }, builtCorrupt.taskRoot, {
+      taskRoot: builtCorrupt.taskRoot,
+    });
+    expect(rCorrupt.status).toBe("workspace_layout_rejected");
+    expect((rCorrupt as { brokenWorktrees: string[] }).brokenWorktrees).toEqual(["src"]);
+    expect(existsSync(join(builtCorrupt.workspace, "SPEC.md"))).toBe(true);
+    expect(existsSync(builtCorrupt.repos.b.canonical)).toBe(true);
+    expect(sh(builtCorrupt.repos.b.source, "git", "branch", "--list", "task/multi")).not.toBe("");
+
+    if (isRoot) {
+      t.skip("root bypasses 0000/0444 permission checks");
+      return;
+    }
+
+    // 2. Unreadable regular `.git` file (0o000) must fail closed rather than look unmanaged.
+    const builtUnreadableGit = await buildMultiRepoWorkspace("layout-unreadable-git");
+    writeFileSync(join(builtUnreadableGit.workspace, "SPEC.md"), "spec\n");
+    const unreadableGitFile = join(builtUnreadableGit.repos.a.canonical, ".git");
+    chmodSync(unreadableGitFile, 0o000);
+    try {
+      const rUnreadable = await teardownTaskRepo(
+        { task: "task/multi" },
+        builtUnreadableGit.taskRoot,
+        { taskRoot: builtUnreadableGit.taskRoot },
+      );
+      expect(rUnreadable.status).toBe("workspace_layout_rejected");
+      expect((rUnreadable as { brokenWorktrees: string[] }).brokenWorktrees).toEqual(["src"]);
+      expect(existsSync(join(builtUnreadableGit.workspace, "SPEC.md"))).toBe(true);
+      expect(existsSync(builtUnreadableGit.repos.b.canonical)).toBe(true);
+    } finally {
+      chmodSync(unreadableGitFile, 0o644);
+    }
+
+    // 3. Unsearchable child directory (0o000) and unsearchable specs/ (0o444) must fail closed.
+    const builtUnsearchable = await buildMultiRepoWorkspace("layout-unsearchable-dir");
+    writeFileSync(join(builtUnsearchable.workspace, "SPEC.md"), "spec\n");
+    const specsDir = join(builtUnsearchable.workspace, "specs");
+    mkdirSync(specsDir, { recursive: true });
+    writeFileSync(join(specsDir, "api.md"), "spec\n");
+    chmodSync(builtUnsearchable.repos.a.canonical, 0o000);
+    chmodSync(specsDir, 0o444);
+    try {
+      const rUnsearchable = await teardownTaskRepo(
+        { task: "task/multi" },
+        builtUnsearchable.taskRoot,
+        { taskRoot: builtUnsearchable.taskRoot },
+      );
+      expect(rUnsearchable.status).toBe("workspace_layout_rejected");
+      expect((rUnsearchable as { brokenWorktrees: string[] }).brokenWorktrees).toEqual([
+        "specs",
+        "src",
+      ]);
+      expect(existsSync(join(builtUnsearchable.workspace, "SPEC.md"))).toBe(true);
+      expect(existsSync(builtUnsearchable.repos.b.canonical)).toBe(true);
+    } finally {
+      chmodSync(builtUnsearchable.repos.a.canonical, 0o755);
+      chmodSync(specsDir, 0o755);
+    }
   });
 });
 
 describe("teardown_task_repo success", () => {
-  test("tears down a multi-repo workspace fully: worktrees, branches, directory", async () => {
+  test("tears down a multi-repo workspace fully: worktrees, branches, known artifacts, directory", async () => {
     const built = await buildMultiRepoWorkspace("happy");
-    // Artifact files (session metadata) are removed with the workspace.
-    writeFileSync(join(built.workspace, "report.md"), "session notes\n");
+    // Recognized task artifacts are removed with the workspace.
+    writeFileSync(join(built.workspace, "SPEC.md"), "spec\n");
+    writeFileSync(join(built.workspace, "RESEARCH.md"), "research\n");
+    writeFileSync(join(built.workspace, "ADR-0001.md"), "adr\n");
+    writeFileSync(join(built.workspace, "build.log"), "ok\n");
+    mkdirSync(join(built.workspace, "specs"), { recursive: true });
+    writeFileSync(join(built.workspace, "specs", "repo-a.md"), "sub-spec\n");
 
     const r = await teardownTaskRepo({ task: "task/multi" }, built.taskRoot, {
       taskRoot: built.taskRoot,
@@ -251,7 +347,9 @@ describe("teardown_task_repo success", () => {
     const done = r as {
       task: string;
       workspace: string;
+      workspaceRemoved: boolean;
       artifacts: string[];
+      preserved: string[];
       repos: {
         repo: string;
         branches: string[];
@@ -259,7 +357,15 @@ describe("teardown_task_repo success", () => {
       }[];
     };
     expect(done.task).toBe("task/multi");
-    expect(done.artifacts).toEqual(["report.md"]);
+    expect(done.workspaceRemoved).toBe(true);
+    expect(done.artifacts).toEqual([
+      "ADR-0001.md",
+      "RESEARCH.md",
+      "SPEC.md",
+      "build.log",
+      "specs/repo-a.md",
+    ]);
+    expect(done.preserved).toEqual([]);
     expect(done.repos).toHaveLength(2);
     // The result's `repo` is the git common dir (the source repo's .git),
     // stated in real-path space.
@@ -310,6 +416,206 @@ describe("teardown_task_repo success", () => {
     // ...while repoB's orphaned branch is left alone (reported by the caller
     // via task_status, removable with a plain non-force branch -d).
     expect(sh(built.repos.b.source, "git", "branch", "--list", "task/multi")).not.toBe("");
+  });
+
+  test("removes managed worktrees and known artifacts while preserving unmanaged files, symlinks, dirs, and standalone nested repos", async () => {
+    const built = await buildMultiRepoWorkspace("preserve-unmanaged");
+    const externalDir = tempDir("preserve-external");
+    const externalTarget = join(externalDir, "external.md");
+    writeFileSync(externalTarget, "keep external target\n");
+
+    // Known task artifacts that MUST be cleaned up.
+    writeFileSync(join(built.workspace, "SPEC.md"), "spec\n");
+    writeFileSync(join(built.workspace, "RESEARCH.md"), "research\n");
+    writeFileSync(join(built.workspace, "ADR-0002-choice.md"), "decision\n");
+    writeFileSync(join(built.workspace, "run.log"), "trace\n");
+    mkdirSync(join(built.workspace, "specs"), { recursive: true });
+    writeFileSync(join(built.workspace, "specs", "service.md"), "service spec\n");
+
+    // Unmanaged files, symlinks, directories, non-.md inside specs/, and a standalone nested repo that MUST stay untouched.
+    writeFileSync(join(built.workspace, "report.md"), "user report\n");
+    writeFileSync(join(built.workspace, "notes.txt"), "notes\n");
+    writeFileSync(join(built.workspace, ".hidden.log"), "dotfile\n");
+    writeFileSync(join(built.workspace, "specs", "raw.txt"), "keep raw\n");
+    mkdirSync(join(built.workspace, "dev"), { recursive: true });
+    writeFileSync(join(built.workspace, "dev", "data.db"), "db-bytes\n");
+    mkdirSync(join(built.workspace, "ui-probe"), { recursive: true });
+    writeFileSync(join(built.workspace, "ui-probe", "shot.png"), "png-bytes\n");
+    const nested = join(built.workspace, "someone-elses-clone");
+    mkdirSync(nested, { recursive: true });
+    sh(nested, "git", "init", "-q", "-b", "main");
+    writeFileSync(join(nested, "keep.txt"), "clone-data\n");
+    // Symlinks — even named like known artifacts — must NEVER be followed or deleted.
+    symlinkSync(externalTarget, join(built.workspace, "ADR-link.md"));
+    symlinkSync(externalDir, join(built.workspace, "ext-link"));
+
+    const r = await teardownTaskRepo({ task: "task/multi" }, built.taskRoot, {
+      taskRoot: built.taskRoot,
+    });
+    expect(r.status).toBe("torn_down");
+    const done = r as {
+      workspaceRemoved: boolean;
+      artifacts: string[];
+      preserved: string[];
+      repos: { repo: string; branches: string[] }[];
+    };
+    expect(done.workspaceRemoved).toBe(false);
+    expect(done.repos).toHaveLength(2);
+    expect(done.artifacts).toEqual([
+      "ADR-0002-choice.md",
+      "RESEARCH.md",
+      "SPEC.md",
+      "run.log",
+      "specs/service.md",
+    ]);
+    expect(done.preserved).toEqual([
+      ".hidden.log",
+      "ADR-link.md",
+      "dev",
+      "ext-link",
+      "notes.txt",
+      "report.md",
+      "someone-elses-clone",
+      "specs/raw.txt",
+      "ui-probe",
+    ]);
+
+    // Managed worktrees and branches are completely removed.
+    expect(existsSync(built.repos.a.canonical)).toBe(false);
+    expect(existsSync(built.repos.a.lane)).toBe(false);
+    expect(existsSync(built.repos.b.canonical)).toBe(false);
+    expect(sh(built.repos.a.source, "git", "branch", "--list", "task/multi")).toBe("");
+    expect(sh(built.repos.a.source, "git", "branch", "--list", "feat/lane")).toBe("");
+    expect(sh(built.repos.b.source, "git", "branch", "--list", "task/multi")).toBe("");
+
+    // Known artifacts are gone.
+    for (const rel of done.artifacts) {
+      expect(existsSync(join(built.workspace, rel))).toBe(false);
+    }
+
+    // Workspace and every unmanaged entry remain intact.
+    expect(existsSync(built.workspace)).toBe(true);
+    expect(readFileSync(join(built.workspace, "report.md"), "utf8")).toBe("user report\n");
+    expect(readFileSync(join(built.workspace, "notes.txt"), "utf8")).toBe("notes\n");
+    expect(readFileSync(join(built.workspace, ".hidden.log"), "utf8")).toBe("dotfile\n");
+    expect(readFileSync(join(built.workspace, "specs", "raw.txt"), "utf8")).toBe("keep raw\n");
+    expect(readFileSync(join(built.workspace, "dev", "data.db"), "utf8")).toBe("db-bytes\n");
+    expect(readFileSync(join(built.workspace, "ui-probe", "shot.png"), "utf8")).toBe("png-bytes\n");
+    expect(readFileSync(join(nested, "keep.txt"), "utf8")).toBe("clone-data\n");
+    expect(lstatSync(join(built.workspace, "ADR-link.md")).isSymbolicLink()).toBe(true);
+    expect(lstatSync(join(built.workspace, "ext-link")).isSymbolicLink()).toBe(true);
+    expect(readFileSync(externalTarget, "utf8")).toBe("keep external target\n");
+
+    // Rerun is cleanly idempotent and still preserves every unmanaged entry.
+    const rerun = await teardownTaskRepo({ task: "task/multi" }, built.taskRoot, {
+      taskRoot: built.taskRoot,
+    });
+    expect(rerun.status).toBe("torn_down");
+    expect((rerun as { workspaceRemoved: boolean }).workspaceRemoved).toBe(false);
+    expect((rerun as { repos: unknown[] }).repos).toEqual([]);
+    expect((rerun as { artifacts: string[] }).artifacts).toEqual([]);
+    expect((rerun as { preserved: string[] }).preserved).toEqual(done.preserved);
+  });
+
+  test("removes empty specs/ directory when all its .md artifacts are cleaned while keeping sibling unmanaged dir", async () => {
+    const taskRoot = tempDir("specs-rmdir-tasks");
+    const source = makeSourceRepo("specs-rmdir", []);
+    const ensured = await ensureTaskRepo(
+      { branch: "feat/specs_clean", source_path: source, base_ref: "main" },
+      source,
+      { taskRoot },
+    );
+    expect(ensured.status).toBe("created");
+    const ws = taskWorkspacePath("feat/specs_clean", taskRoot);
+    mkdirSync(join(ws, "specs"), { recursive: true });
+    writeFileSync(join(ws, "specs", "api.md"), "api spec\n");
+    mkdirSync(join(ws, "dev"), { recursive: true });
+    writeFileSync(join(ws, "dev", "state.json"), "{}\n");
+
+    const r = await teardownTaskRepo({ task: "feat/specs_clean" }, source, { taskRoot });
+    expect(r.status).toBe("torn_down");
+    const done = r as { workspaceRemoved: boolean; artifacts: string[]; preserved: string[] };
+    expect(done.workspaceRemoved).toBe(false);
+    expect(done.artifacts).toEqual(["specs/api.md"]);
+    expect(done.preserved).toEqual(["dev"]);
+    expect(existsSync(join(ws, "specs"))).toBe(false);
+    expect(existsSync(join(ws, "dev", "state.json"))).toBe(true);
+  });
+
+  test("never follows symlinks for specs or specs/*.md and preserves a git repo named specs", async () => {
+    // 1. `specs` as a symlink to an external dir containing `.md` files must stay untouched.
+    const taskRoot1 = tempDir("specs-symlink-dir-tasks");
+    const source1 = makeSourceRepo("specs-symlink-dir", []);
+    const ensured1 = await ensureTaskRepo(
+      { branch: "feat/specs_symdir", source_path: source1, base_ref: "main" },
+      source1,
+      { taskRoot: taskRoot1 },
+    );
+    expect(ensured1.status).toBe("created");
+    const ws1 = taskWorkspacePath("feat/specs_symdir", taskRoot1);
+    const externalDir = tempDir("specs-symlink-external");
+    const externalSpec = join(externalDir, "api.md");
+    writeFileSync(externalSpec, "do not delete\n");
+    symlinkSync(externalDir, join(ws1, "specs"));
+
+    const r1 = await teardownTaskRepo({ task: "feat/specs_symdir" }, source1, { taskRoot: taskRoot1 });
+    expect(r1.status).toBe("torn_down");
+    expect((r1 as { workspaceRemoved: boolean; artifacts: string[]; preserved: string[] })).toMatchObject({
+      workspaceRemoved: false,
+      artifacts: [],
+      preserved: ["specs"],
+    });
+    expect(lstatSync(join(ws1, "specs")).isSymbolicLink()).toBe(true);
+    expect(readFileSync(externalSpec, "utf8")).toBe("do not delete\n");
+
+    // 2. Symlink `specs/link.md` inside a real `specs/` dir is preserved while regular `specs/ok.md` is removed.
+    const taskRoot2 = tempDir("specs-symlink-leaf-tasks");
+    const source2 = makeSourceRepo("specs-symlink-leaf", []);
+    const ensured2 = await ensureTaskRepo(
+      { branch: "feat/specs_symleaf", source_path: source2, base_ref: "main" },
+      source2,
+      { taskRoot: taskRoot2 },
+    );
+    expect(ensured2.status).toBe("created");
+    const ws2 = taskWorkspacePath("feat/specs_symleaf", taskRoot2);
+    mkdirSync(join(ws2, "specs"), { recursive: true });
+    writeFileSync(join(ws2, "specs", "ok.md"), "remove me\n");
+    symlinkSync(externalSpec, join(ws2, "specs", "link.md"));
+
+    const r2 = await teardownTaskRepo({ task: "feat/specs_symleaf" }, source2, { taskRoot: taskRoot2 });
+    expect(r2.status).toBe("torn_down");
+    expect((r2 as { workspaceRemoved: boolean; artifacts: string[]; preserved: string[] })).toMatchObject({
+      workspaceRemoved: false,
+      artifacts: ["specs/ok.md"],
+      preserved: ["specs/link.md"],
+    });
+    expect(existsSync(join(ws2, "specs", "ok.md"))).toBe(false);
+    expect(lstatSync(join(ws2, "specs", "link.md")).isSymbolicLink()).toBe(true);
+    expect(readFileSync(externalSpec, "utf8")).toBe("do not delete\n");
+
+    // 3. Standalone nested git repository named `specs` must be preserved whole (including its `.md` files).
+    const taskRoot3 = tempDir("specs-nested-repo-tasks");
+    const source3 = makeSourceRepo("specs-nested-repo", []);
+    const ensured3 = await ensureTaskRepo(
+      { branch: "feat/specs_repo", source_path: source3, base_ref: "main" },
+      source3,
+      { taskRoot: taskRoot3 },
+    );
+    expect(ensured3.status).toBe("created");
+    const ws3 = taskWorkspacePath("feat/specs_repo", taskRoot3);
+    const specsRepo = join(ws3, "specs");
+    mkdirSync(specsRepo, { recursive: true });
+    sh(specsRepo, "git", "init", "-q", "-b", "main");
+    writeFileSync(join(specsRepo, "README.md"), "repo readme\n");
+
+    const r3 = await teardownTaskRepo({ task: "feat/specs_repo" }, source3, { taskRoot: taskRoot3 });
+    expect(r3.status).toBe("torn_down");
+    expect((r3 as { workspaceRemoved: boolean; artifacts: string[]; preserved: string[] })).toMatchObject({
+      workspaceRemoved: false,
+      artifacts: [],
+      preserved: ["specs"],
+    });
+    expect(readFileSync(join(specsRepo, "README.md"), "utf8")).toBe("repo readme\n");
   });
 });
 
@@ -818,6 +1124,20 @@ describe("pre-flight Git writeability guard", () => {
       expect(existsSync(join(wt, "README.md"))).toBe(true);
     } finally {
       chmodSync(ws, 0o755);
+    }
+
+    // 6. Read-only specs/ dir with removable *.md stops before deleting any worktree.
+    const specsDir = join(ws, "specs");
+    mkdirSync(specsDir, { recursive: true });
+    writeFileSync(join(specsDir, "api.md"), "spec\n");
+    chmodSync(specsDir, 0o555);
+    try {
+      const blockedSpecs = await teardownTaskRepo({ task: "feat/preflight_td" }, source, { taskRoot });
+      expect(blockedSpecs.status).toBe("error");
+      expect(existsSync(join(wt, "README.md"))).toBe(true);
+      expect(existsSync(join(specsDir, "api.md"))).toBe(true);
+    } finally {
+      chmodSync(specsDir, 0o755);
     }
 
     // Once writable, rerun cleans worktree, branch, registration, and workspace cleanly with zero leftover probe files.

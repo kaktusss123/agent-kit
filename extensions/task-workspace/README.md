@@ -47,9 +47,14 @@ not mislabeled as a missing workspace.
 - **`remove_task_lane`** — safely remove one clean secondary lane from its
   managed task workspace (canonical worktrees rejected; non-force only).
 - **`teardown_task_repo`** — guarded teardown of one canonical task workspace
-  (refuses dirty worktrees, live owners, `branch_in_use`, unexpected layouts,
-  and unmerged branches; recognizes regular merges, squash merges, and
-  rebased/cherry-picked linear branches via read-only `git patch-id --stable`).
+  (refuses dirty worktrees, live owners, `branch_in_use`, broken/detached linked
+  worktrees or a Git common dir inside the workspace, and unmerged branches;
+  recognizes regular merges, squash merges, and rebased/cherry-picked linear
+  branches via read-only `git patch-id --stable`; removes managed worktrees,
+  their branches, and recognized task artifacts `SPEC.md`, `RESEARCH.md`,
+  `ADR-*.md`, `specs/*.md`, `*.log`, while preserving unmanaged files, symlinks,
+  and directories untouched in `preserved` and removing the workspace directory
+  only when empty).
 - **`agent-kit task prune`** — explicit CLI sweep over managed task workspaces
   using pure local Git facts (`--dry-run` default, `--apply` removes proven
   merged clean/unowned workspaces, `--fetch` runs `git fetch --prune --no-prune-tags --all`
