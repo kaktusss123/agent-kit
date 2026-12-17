@@ -31,6 +31,7 @@ Check the changed code and necessary surrounding context for:
 - correctness and failure paths;
 - ownership and dependency direction;
 - unnecessary complexity or abstractions;
+- parallel re-implementations of existing repository UI components, primitives, or helpers (check live sibling surfaces, not only the diff);
 - compatibility/migration concerns;
 - state/retry/recovery issues;
 - test quality and verification gaps;
