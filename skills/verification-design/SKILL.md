@@ -28,6 +28,7 @@ Do not use:
 - compile success as proof of runtime behavior;
 - a unit test that bypasses the integration being changed;
 - snapshots that cannot fail on the requested behavior;
+- a live or browser capture that rendered an empty, single-entity, or probe-failed fallback instead of the changed interactive or multi-entity state (mark that claim `NOT_RUN` or `unknown` until the target state is populated and observed);
 - manual inspection when a cheap deterministic check exists.
 
 A negative or blocking conclusion needs a positive control through the same probe path when feasible. Prove that the probe can observe a known-success case before trusting its failure result.
