@@ -19,7 +19,7 @@ In Antigravity, read `references/antigravity/workflow.md` BEFORE any runtime ref
 below. That binding maps the workflow onto the host-neutral `agent-kit task` CLI,
 Antigravity native subagents (`define_subagent` / `invoke_subagent` / `send_message`),
 and manually read settled Git facts. For checkpoints read
-`$HOME/.gemini/config/skills/git-commit/references/antigravity/checkpoint.md`.
+`$HOME/.agents/skills/git-commit/references/antigravity/checkpoint.md`.
 
 Shared identity, ownership, review and no-primary-write policy still applies.
 Where a host binding differs, it wins. The mandatory Pi references below apply

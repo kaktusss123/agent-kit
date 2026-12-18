@@ -17,9 +17,10 @@ function fresh() {
   const kit = join(sandbox, 'kit');
   const state = join(home, '.local/state/agent-kit');
   const config = join(home, '.gemini/config');
+  const shared = join(home, '.agents');
   mkdirSync(home, { recursive: true });
   mkdirSync(kit, { recursive: true });
-  for (const dir of ['bin', 'rules', 'skills', 'antigravity']) {
+  for (const dir of ['bin', 'rules', 'skills', 'agent-skills', 'codex', 'antigravity']) {
     cpSync(join(repo, dir), join(kit, dir), { recursive: true });
   }
   const env = { ...process.env, HOME: home, XDG_STATE_HOME: join(home, '.local/state'), PATH: stripShimFromPath(process.env.PATH ?? '') };
@@ -29,13 +30,13 @@ function fresh() {
   function cli(args, checkout = kit) {
     return spawnSync(process.execPath, [join(checkout, 'bin/agent-kit'), ...args], { env, cwd: home, encoding: 'utf8' });
   }
-  return { home, kit, env, cli, state, config };
+  return { home, kit, env, cli, state, config, shared };
 }
 
 function ok(proc) { assert.equal(proc.status, 0, proc.stdout + proc.stderr); }
 function text(path) { return readFileSync(path, 'utf8'); }
 
-test('Antigravity install links skills (/spec, /dev, shared) and agent-kit plugin without touching foreign config', () => {
+test('Antigravity install links skills into ~/.agents/skills and plugin into ~/.gemini/config without touching foreign config', () => {
   const f = fresh();
   const alternateConfig = join(f.home, 'alternate-config');
   f.env.ANTIGRAVITY_CONFIG_DIR = alternateConfig;
@@ -47,31 +48,38 @@ test('Antigravity install links skills (/spec, /dev, shared) and agent-kit plugi
   assert.equal(text(join(f.state, 'hosts')), 'antigravity\n');
   assert.ok(!existsSync(alternateConfig));
 
-  // Foreign files remain untouched.
+  // Foreign files remain untouched, and no agent-kit skills are linked into ~/.gemini/config/skills.
   assert.equal(text(join(f.config, 'hooks.json')), '{"user-hook": {}}\n');
   assert.equal(readlinkSync(join(f.config, 'skills/orchestration')), '/foreign/orchestration');
+  assert.ok(!existsSync(join(f.config, 'skills/git-task')));
+  assert.ok(!existsSync(join(f.config, 'skills/spec')));
+  assert.ok(!existsSync(join(f.config, 'skills/dev')));
 
-  // Shared and entrypoint skills are linked.
-  assert.equal(readlinkSync(join(f.config, 'skills/git-task')), join(f.kit, 'skills/git-task'));
-  assert.equal(readlinkSync(join(f.config, 'skills/spec')), join(f.kit, 'antigravity/skills/spec'));
-  assert.equal(readlinkSync(join(f.config, 'skills/dev')), join(f.kit, 'antigravity/skills/dev'));
+  // Shared and entrypoint skills are linked in ~/.agents/skills.
+  assert.equal(readlinkSync(join(f.shared, 'skills/git-task')), join(f.kit, 'skills/git-task'));
+  assert.equal(readlinkSync(join(f.shared, 'skills/spec')), join(f.kit, 'agent-skills/spec'));
+  assert.equal(readlinkSync(join(f.shared, 'skills/dev')), join(f.kit, 'agent-skills/dev'));
+  assert.match(text(join(f.state, 'links-agents-skills.tsv')), /^skills\/git-task\t/m);
+  assert.doesNotMatch(text(join(f.state, 'links-antigravity.tsv')), /^skills\//m);
 
-  // All installed-addressable references inside spec/dev/workflow resolve.
-  for (const file of [
-    'skills/spec/SKILL.md',
-    'skills/dev/SKILL.md',
-    'skills/git-task/references/antigravity/workflow.md',
+  // All installed-addressable references inside spec/dev/workflow/rules resolve under ~/.agents/skills.
+  const pluginDir = join(f.config, 'plugins/agent-kit');
+  for (const [label, filePath] of [
+    ['skills/spec/SKILL.md', join(f.shared, 'skills/spec/SKILL.md')],
+    ['skills/dev/SKILL.md', join(f.shared, 'skills/dev/SKILL.md')],
+    ['skills/git-task/references/antigravity/workflow.md', join(f.shared, 'skills/git-task/references/antigravity/workflow.md')],
+    ['plugins/agent-kit/rules/AGENTS.md', join(pluginDir, 'rules/AGENTS.md')],
   ]) {
-    const content = text(join(f.config, file));
-    const refs = [...content.matchAll(/\$HOME\/\.gemini\/config\/skills\/[A-Za-z0-9._/-]+\.md/g)];
-    assert.ok(refs.length, `missing installed-addressable references in ${file}`);
+    const content = text(filePath);
+    assert.doesNotMatch(content, /\$HOME\/\.gemini\/config\/skills\//, `${label} must not cite ~/.gemini/config/skills`);
+    const refs = [...content.matchAll(/\$HOME\/\.agents\/skills\/[A-Za-z0-9._/-]+\.md/g)];
+    assert.ok(refs.length, `missing installed-addressable references in ${label}`);
     for (const [ref] of refs) {
-      assert.ok(existsSync(ref.replace('$HOME', f.home)), `${file}: ${ref}`);
+      assert.ok(existsSync(ref.replace('$HOME', f.home)), `${label}: ${ref}`);
     }
   }
 
   // Plugin manifest, merged rules, and hooks.json exist and are valid.
-  const pluginDir = join(f.config, 'plugins/agent-kit');
   assert.equal(JSON.parse(text(join(pluginDir, 'plugin.json'))).name, 'agent-kit');
   const rules = text(join(pluginDir, 'rules/AGENTS.md'));
   assert.match(rules, /^# Antigravity host binding/);
@@ -86,14 +94,82 @@ test('Antigravity install links skills (/spec, /dev, shared) and agent-kit plugi
   ok(f.cli(['install']));
   assert.equal(readlinkSync(join(pluginDir, 'rules/AGENTS.md')), beforeRules);
 
-  // Uninstall removes only owned links and leaves foreign config intact.
+  // Uninstall removes owned plugin and shared skill links and leaves foreign config intact.
   ok(f.cli(['uninstall', 'antigravity']));
-  assert.ok(!existsSync(join(f.config, 'skills/spec')));
-  assert.ok(!existsSync(join(f.config, 'skills/git-task')));
+  assert.ok(!existsSync(join(f.shared, 'skills/spec')));
+  assert.ok(!existsSync(join(f.shared, 'skills/git-task')));
   assert.ok(!existsSync(join(pluginDir, 'hooks.json')));
   assert.ok(!existsSync(join(pluginDir, 'rules/AGENTS.md')));
   assert.equal(text(join(f.config, 'hooks.json')), '{"user-hook": {}}\n');
   assert.equal(readlinkSync(join(f.config, 'skills/orchestration')), '/foreign/orchestration');
+});
+
+test('Codex and Antigravity share ~/.agents/skills without conflict and preserve it until the last consumer uninstalls', () => {
+  const f = fresh();
+  ok(f.cli(['install', 'codex']));
+  ok(f.cli(['install', 'antigravity']));
+  assert.equal(text(join(f.state, 'hosts')), 'codex\nantigravity\n');
+  assert.equal(readlinkSync(join(f.shared, 'skills/git-task')), join(f.kit, 'skills/git-task'));
+  assert.equal(readlinkSync(join(f.shared, 'skills/spec')), join(f.kit, 'agent-skills/spec'));
+  assert.ok(!existsSync(join(f.config, 'skills/git-task')));
+
+  // Uninstalling antigravity keeps shared ~/.agents/skills intact for codex.
+  ok(f.cli(['uninstall', 'antigravity']));
+  assert.ok(!existsSync(join(f.config, 'plugins/agent-kit/rules/AGENTS.md')));
+  assert.equal(readlinkSync(join(f.shared, 'skills/git-task')), join(f.kit, 'skills/git-task'));
+  assert.equal(readlinkSync(join(f.shared, 'skills/spec')), join(f.kit, 'agent-skills/spec'));
+
+  // Uninstalling codex removes shared ~/.agents/skills now that no consumer remains.
+  ok(f.cli(['uninstall', 'codex']));
+  assert.ok(!existsSync(join(f.shared, 'skills/git-task')));
+  assert.ok(!existsSync(join(f.shared, 'skills/spec')));
+});
+
+test('upgrade prunes legacy ~/.gemini/config/skills links and migrates links-codex-skills.tsv cleanly', () => {
+  const f = fresh();
+  mkdirSync(join(f.config, 'skills'), { recursive: true });
+  mkdirSync(join(f.shared, 'skills'), { recursive: true });
+  mkdirSync(f.state, { recursive: true });
+
+  // Simulate an older install with Antigravity skills in ~/.gemini/config/skills and Codex skills in links-codex-skills.tsv.
+  const oldAgyGitTask = join(f.kit, 'skills/git-task');
+  const oldAgySpec = join(f.kit, 'antigravity/skills/spec');
+  const oldCodexSpec = join(f.kit, 'codex/skills/spec');
+  const oldCodexDev = join(f.kit, 'codex/skills/dev');
+  symlinkSync(oldAgyGitTask, join(f.config, 'skills/git-task'));
+  symlinkSync(oldAgySpec, join(f.config, 'skills/spec'));
+  symlinkSync('/foreign/custom', join(f.config, 'skills/custom'));
+  symlinkSync(oldAgyGitTask, join(f.shared, 'skills/git-task'));
+  symlinkSync(oldCodexSpec, join(f.shared, 'skills/spec'));
+  symlinkSync(oldCodexDev, join(f.shared, 'skills/dev'));
+
+  writeFileSync(join(f.state, 'hosts'), 'codex\nantigravity\n');
+  writeFileSync(
+    join(f.state, 'links-antigravity.tsv'),
+    `skills/git-task\t${oldAgyGitTask}\nskills/spec\t${oldAgySpec}\n`,
+  );
+  writeFileSync(
+    join(f.state, 'links-codex-skills.tsv'),
+    `skills/git-task\t${oldAgyGitTask}\nskills/spec\t${oldCodexSpec}\nskills/dev\t${oldCodexDev}\n`,
+  );
+
+  // Read-only status inspects legacy state without mutating disk.
+  const statusBefore = f.cli(['status']);
+  ok(statusBefore);
+  assert.ok(existsSync(join(f.state, 'links-codex-skills.tsv')));
+  assert.ok(!existsSync(join(f.state, 'links-agents-skills.tsv')));
+  assert.match(statusBefore.stdout, /links-codex-skills\.tsv/);
+
+  // Reconcile migrates links-codex-skills.tsv -> links-agents-skills.tsv, relinks spec/dev, and prunes ~/.gemini/config/skills.
+  ok(f.cli(['install']));
+  assert.ok(!existsSync(join(f.state, 'links-codex-skills.tsv')));
+  assert.ok(existsSync(join(f.state, 'links-agents-skills.tsv')));
+  assert.ok(!existsSync(join(f.config, 'skills/git-task')));
+  assert.ok(!existsSync(join(f.config, 'skills/spec')));
+  assert.equal(readlinkSync(join(f.config, 'skills/custom')), '/foreign/custom');
+  assert.equal(readlinkSync(join(f.shared, 'skills/spec')), join(f.kit, 'agent-skills/spec'));
+  assert.equal(readlinkSync(join(f.shared, 'skills/dev')), join(f.kit, 'agent-skills/dev'));
+  assert.equal(readlinkSync(join(f.shared, 'skills/git-task')), join(f.kit, 'skills/git-task'));
 });
 
 test('resolveStableNodePath prefers Homebrew bin symlink over versioned Cellar path', () => {

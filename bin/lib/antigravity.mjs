@@ -22,7 +22,7 @@ export function resolveStableNodePath(execPath = process.execPath) {
 }
 
 export function antigravityArtifacts(context) {
-	if (context.host !== "antigravity") return [];
+	if (context.host !== "antigravity" || context.scope !== "config") return [];
 	let rules;
 	try {
 		rules = readFileSync(join(context.repo, "rules/antigravity.md"), "utf8") + "\n\n" +

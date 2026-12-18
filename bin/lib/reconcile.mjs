@@ -9,11 +9,11 @@
 // written once at the end, so an interrupted run leaves the previous record
 // rather than a claim about a link that was never created.
 
-import { mkdirSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { desiredEntities, retiredWorkLinks, validateEntity } from "./entities.mjs";
 import { lstatOrNull, msg, readlinkOrNull, replaceSymlink, statOrNull, warn } from "./io.mjs";
-import { HOSTS, hostList } from "./paths.mjs";
+import { HOSTS, hostList, usesSharedSkills } from "./paths.mjs";
 import { codexArtifacts, materializeCodexArtifacts } from "./codex.mjs";
 import { antigravityArtifacts, materializeAntigravityArtifacts } from "./antigravity.mjs";
 import {
@@ -178,8 +178,22 @@ export function uninstall(context) {
 	}
 }
 
+function effectiveStateFile(context) {
+	if (context.legacyStateFile && !lstatOrNull(context.stateFile) && lstatOrNull(context.legacyStateFile)?.isFile()) {
+		return context.legacyStateFile;
+	}
+	return context.stateFile;
+}
+
+function migrateSharedSkillsState(context) {
+	if (!context.legacyStateFile) return;
+	if (lstatOrNull(context.stateFile) || !lstatOrNull(context.legacyStateFile)?.isFile()) return;
+	renameSync(context.legacyStateFile, context.stateFile);
+}
+
 export function status(context, note = "") {
-	const owned = loadLinkState(context.stateFile);
+	const stateFile = effectiveStateFile(context);
+	const owned = loadLinkState(stateFile);
 	const desired = [
 		...desiredEntities(context.host, context.repo, context.scope),
 		...codexArtifacts(context),
@@ -220,7 +234,7 @@ export function status(context, note = "") {
 	msg(
 		`    state: ${owned.length} managed — ${uptodate} up to date, ${stale} relink needed, ${missing} missing, ${foreign} redirected`,
 	);
-	msg(`    state file: ${context.stateFile}`);
+	msg(`    state file: ${stateFile}`);
 }
 
 export function statusAll(paths) {
@@ -239,6 +253,7 @@ export function statusAll(paths) {
 	for (const host of HOSTS) {
 		for (const context of paths.hostContexts(host)) status(context, selected.includes(host) ? "" : "not selected");
 	}
+	status(paths.sharedSkillsContext(), selected.some(usesSharedSkills) ? "" : "not selected");
 
 	const record = loadCommandRecord(paths.commandFile);
 	msg("");
@@ -313,6 +328,12 @@ export function installHosts(paths, namedHosts) {
 		}
 		if (host === "codex") msg("Codex hooks require explicit review/trust via /hooks; installation does not enable trust or edit config.toml.");
 	}
+	if (selected.some(usesSharedSkills)) {
+		const shared = paths.sharedSkillsContext();
+		migrateSharedSkillsState(shared);
+		msg(`Installing (${shared.host} ${shared.scope} root: ${shared.root}):`);
+		if (reconcile(shared) !== 0) rc = 1;
+	}
 	saveSelection(paths, selected);
 	bootstrapSelf(paths);
 	return rc;
@@ -323,6 +344,7 @@ export function uninstallHosts(paths, namedHosts) {
 	// derived from the link state that uninstall is about to empty.
 	const selection = loadSelection(paths);
 	const targets = namedHosts.length > 0 ? hostList(namedHosts) : [...HOSTS];
+	const remaining = namedHosts.length === 0 ? [] : selection.hosts.filter((host) => !targets.includes(host));
 
 	for (const host of HOSTS) {
 		if (!targets.includes(host)) continue;
@@ -331,14 +353,22 @@ export function uninstallHosts(paths, namedHosts) {
 			uninstall(context);
 		}
 	}
+	if (targets.some(usesSharedSkills)) {
+		const shared = paths.sharedSkillsContext();
+		if (remaining.some(usesSharedSkills)) {
+			const keptBy = remaining.filter(usesSharedSkills).join(", ");
+			msg(`Keeping shared skills (${shared.root}: still used by ${keptBy})`);
+		} else {
+			migrateSharedSkillsState(shared);
+			msg(`Uninstalling (${shared.host} ${shared.scope} root: ${shared.root}):`);
+			uninstall(shared);
+		}
+	}
 
 	if (namedHosts.length === 0) {
 		rmSync(paths.selectionFile, { force: true });
 		return;
 	}
-	saveSelection(
-		paths,
-		selection.hosts.filter((host) => !targets.includes(host)),
-	);
+	saveSelection(paths, remaining);
 }
 

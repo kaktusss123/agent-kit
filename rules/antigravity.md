@@ -3,22 +3,25 @@
 Read this binding before the shared rules below: Pi and Claude Code names in
 `AGENTS.md` and `skills/` map onto Antigravity's native tools as follows.
 
-- `skill://<name>` resolves to `$HOME/.gemini/config/skills/<name>/SKILL.md`;
+- `skill://<name>` resolves to `$HOME/.agents/skills/<name>/SKILL.md`;
   read it and any referenced files relative to that skill directory using
   the active file-reading tool (`read_file` in `agy` CLI, `view_file` in IDE/App).
-- `/spec` and `/dev` are Antigravity skills (`spec` and `dev`) with the same
-  workflow as in Pi and Claude Code.
+- `/spec` and `/dev` are shared skills (`$HOME/.agents/skills/{spec,dev}`) with
+  the same workflow as in Pi, Claude Code, and Codex.
+- This file is generated from `rules/antigravity.md` and `rules/AGENTS.md` in
+  the `agent-kit` repository; edit those sources and run `agent-kit install`
+  instead of editing the generated copy.
 - "the ask tool" / `ask` maps to `ask_question` for structured choices, or a
   direct plain-text question for trivial yes/no clarifications. Subagents
   cannot ask the user directly; they return a `blocked` report naming the open
   question.
 - `web_search` maps to `search_web`.
 - Before any Git task work, read the Antigravity binding at
-  `$HOME/.gemini/config/skills/git-task/references/antigravity/workflow.md`
+  `$HOME/.agents/skills/git-task/references/antigravity/workflow.md`
   BEFORE any Pi runtime reference. It replaces Pi-specific workspace and
   delegation mechanics.
 - Before a checkpoint commit, read
-  `$HOME/.gemini/config/skills/git-commit/references/antigravity/checkpoint.md`
+  `$HOME/.agents/skills/git-commit/references/antigravity/checkpoint.md`
   instead of the Pi checkpoint reference. Commit only through
   `agent-kit task commit` over the shared core.
 - The task-workspace runtime is `agent-kit task <op> '<json>'` through
