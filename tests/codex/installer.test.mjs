@@ -16,7 +16,7 @@ function fresh() {
   const state = join(home, '.local/state/agent-kit');
   mkdirSync(home);
   mkdirSync(kit);
-  for (const dir of ['bin', 'rules', 'skills', 'codex']) cpSync(join(repo, dir), join(kit, dir), { recursive: true });
+  for (const dir of ['bin', 'rules', 'skills', 'agent-skills', 'codex']) cpSync(join(repo, dir), join(kit, dir), { recursive: true });
   const env = { ...process.env, HOME: home, XDG_STATE_HOME: join(home, '.local/state'), PATH: stripShimFromPath(process.env.PATH ?? '') };
   for (const key of ['AGENT_KIT_ROOT', 'CODEX_HOME', 'PI_AGENT_DIR', 'CLAUDE_CONFIG_DIR', 'AGENT_TASK_ROOT']) delete env[key];
   function cli(args, checkout = kit) {
@@ -32,7 +32,7 @@ test('Codex-only fresh/repeat install, two explicit scope roots and independent 
   ok(f.cli(['install', 'codex']));
   assert.equal(text(join(f.state, 'hosts')), 'codex\n');
   assert.equal(readlinkSync(join(f.shared, 'skills/git-task')), join(f.kit, 'skills/git-task'));
-  assert.equal(readlinkSync(join(f.shared, 'skills/spec')), join(f.kit, 'codex/skills/spec'));
+  assert.equal(readlinkSync(join(f.shared, 'skills/spec')), join(f.kit, 'agent-skills/spec'));
   for (const file of ['skills/spec/SKILL.md', 'skills/dev/SKILL.md', 'skills/git-task/references/codex/workflow.md']) {
     const content = text(join(f.shared, file));
     const references = [...content.matchAll(/\$HOME\/\.agents\/skills\/[A-Za-z0-9._/-]+\.md/g)];
@@ -44,7 +44,7 @@ test('Codex-only fresh/repeat install, two explicit scope roots and independent 
   const hooks = JSON.parse(text(join(f.config, 'hooks.json')));
   assert.equal(hooks.hooks.PreToolUse[0].matcher, '^(Bash|apply_patch)$');
   assert.match(text(join(f.state, 'links-codex.tsv')), /^AGENTS.md\t/m);
-  assert.match(text(join(f.state, 'links-codex-skills.tsv')), /^skills\/git-task\t/m);
+  assert.match(text(join(f.state, 'links-agents-skills.tsv')), /^skills\/git-task\t/m);
   assert.ok(!existsSync(join(f.home, '.pi')));
   assert.ok(!existsSync(join(f.config, 'skills')));
   const before = readlinkSync(join(f.config, 'AGENTS.md'));
@@ -133,7 +133,7 @@ test('selected-host update through local upstream reconciles Codex source additi
   git('-C', f.kit, 'init', '-qb', 'main');
   git('-C', f.kit, 'config', 'user.name', 'Fixture');
   git('-C', f.kit, 'config', 'user.email', 'fixture@example.invalid');
-  git('-C', f.kit, 'add', 'bin', 'rules', 'skills', 'codex');
+  git('-C', f.kit, 'add', 'bin', 'rules', 'skills', 'agent-skills', 'codex');
   git('-C', f.kit, 'commit', '-qm', 'initial');
   const remote = join(sandbox, 'remote.git');
   git('init', '--bare', '-q', remote);

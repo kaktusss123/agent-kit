@@ -16,7 +16,7 @@ stdin. Pass absolute paths. Each `run_command` starts a fresh shell session.
 | `ensure` | `{ "branch": "<task branch>", "source_path": "<repo>" }`; optional authorized `base_ref`, `remote`; secondary lanes additionally `task`, `slot` |
 | `remove-lane` | `{ "task": "<identity>", "path": "<lane>" }` (removes the clean worktree and attempts safe `git branch -d`; returns `branch_delete_blocked` if Git refuses non-force deletion, leaving the branch intact) |
 | `teardown` | `{ "task": "<identity>" }` |
-| `commit` | See `$HOME/.gemini/config/skills/git-commit/references/antigravity/checkpoint.md` |
+| `commit` | See `$HOME/.agents/skills/git-commit/references/antigravity/checkpoint.md` |
 | `current` | `{ "cwd": "<absolute path>", "selections": [] }` (read-only projection) |
 
 Exit 0 means a structured result, including refusals such as
@@ -107,7 +107,7 @@ declared by the host):
   - Change only this repository. Never touch the primary checkout or other
     repositories.
   - Commit only through `agent-kit task commit` (contract:
-    `$HOME/.gemini/config/skills/git-commit/references/antigravity/checkpoint.md`).
+    `$HOME/.agents/skills/git-commit/references/antigravity/checkpoint.md`).
     Never run raw `git commit`, never use `--no-verify`.
   - A guard denial is a routing failure, never permission to repeat the
     mutation through another tool or shell command.

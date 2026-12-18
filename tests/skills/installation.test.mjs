@@ -17,7 +17,7 @@ test('normal installation discovers portable workflows for all hosts and the rem
     const env = { ...process.env, HOME: home, XDG_STATE_HOME: join(home, '.local/state'), PATH: stripShimFromPath(process.env.PATH ?? '') };
     for (const key of ['AGENT_KIT_ROOT', 'CODEX_HOME', 'PI_AGENT_DIR', 'CLAUDE_CONFIG_DIR', 'AGENT_TASK_ROOT']) delete env[key];
     const run = (op) => {
-      const result = spawnSync(process.execPath, [join(repo, 'bin/agent-kit'), op, 'pi', 'claude-code', 'codex'], { env, cwd: home, encoding: 'utf8' });
+      const result = spawnSync(process.execPath, [join(repo, 'bin/agent-kit'), op, 'pi', 'claude-code', 'codex', 'antigravity'], { env, cwd: home, encoding: 'utf8' });
       assert.equal(result.status, 0, result.stdout + result.stderr);
     };
     const hostRoots = [join(home, '.pi/agent'), join(home, '.claude'), join(home, '.agents')];
@@ -42,9 +42,10 @@ test('normal installation discovers portable workflows for all hosts and the rem
     const reminder = join(home, '.pi/agent/extensions/skill-reflection');
     assert.equal(readlinkSync(reminder), join(repo, 'extensions/skill-reflection'));
     assert.ok(existsSync(join(reminder, 'index.ts')));
-    for (const hostRoot of [join(home, '.claude'), join(home, '.codex')]) {
+    for (const hostRoot of [join(home, '.claude'), join(home, '.codex'), join(home, '.gemini/config')]) {
       assert.equal(existsSync(join(hostRoot, 'extensions/skill-reflection')), false);
     }
+    assert.equal(existsSync(join(home, '.gemini/config/skills')), false);
     const generatedRules = readlinkSync(rules);
     run('install');
     checkRules();

@@ -80,12 +80,14 @@ function single(repo, sourceRel, destRel, kind) {
 // Core has one delivery set. Ownership affects safe reconciliation, never
 // which retired resources are delivered.
 export function desiredEntities(host, repo, scope) {
-	if (host === "codex" && scope === "config") return [];
-	const entities = category(repo, "skills", "skills");
-	if (host === "codex") {
-		entities.push(...category(repo, "codex/skills", "skills"));
-		return entities;
+	if (host === "agents" && scope === "skills") {
+		return [...category(repo, "skills", "skills"), ...category(repo, "agent-skills", "skills")];
 	}
+	if (host === "codex" && scope === "config") return [];
+	if (host === "antigravity" && scope === "config") {
+		return single(repo, "antigravity/plugin/plugin.json", "plugins/agent-kit/plugin.json", "file");
+	}
+	const entities = category(repo, "skills", "skills");
 	if (host === "pi") {
 		entities.push(...category(repo, "extensions", "extensions"));
 		entities.push(...category(repo, "prompts", "prompts"));
@@ -102,13 +104,6 @@ export function desiredEntities(host, repo, scope) {
 		entities.push(...single(repo, "claude-code/plugin", "skills/agent-kit", "dir"));
 		entities.push(...category(repo, "claude-code/commands", "commands"));
 		entities.push(...category(repo, "claude-code/agents", "agents"));
-		return entities;
-	}
-	if (host === "antigravity") {
-		entities.push(...category(repo, "antigravity/skills", "skills"));
-		entities.push(
-			...single(repo, "antigravity/plugin/plugin.json", "plugins/agent-kit/plugin.json", "file"),
-		);
 		return entities;
 	}
 	die(`unknown host: ${host}`);

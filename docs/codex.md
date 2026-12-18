@@ -22,7 +22,7 @@ Pi/Claude не расширяется сам; свежая установка б
 | Файл состояния в `$XDG_STATE_HOME/agent-kit` | Корень назначения | Пути |
 | --- | --- | --- |
 | `links-codex.tsv` | `${CODEX_HOME:-$HOME/.codex}` | `AGENTS.md`, `hooks.json` |
-| `links-codex-skills.tsv` | `$HOME/.agents` | `skills/<name>` |
+| `links-agents-skills.tsv` | `$HOME/.agents` | `skills/<name>` (общие с Antigravity) |
 
 Если `XDG_STATE_HOME` не задан, база — `$HOME/.local/state`. Формат каждого файла
 тот же: `<относительный путь> TAB <абсолютный источник>`. Файлы Pi (`links.tsv`)

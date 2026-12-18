@@ -20,14 +20,15 @@
 //     claude-code/commands/* -> commands/*      (/spec, /dev entrypoints)
 //     claude-code/agents/*   -> agents/*        (Explore, repo-owner subagents)
 //
-//   codex (two explicit scopes; see docs/codex.md):
-//     skills/* + codex/skills/* -> $HOME/.agents/skills/*
-//     generated rules/hooks    -> ${CODEX_HOME:-$HOME/.codex}/{AGENTS.md,hooks.json}
+//   codex + antigravity shared skills root ($HOME/.agents):
+//     skills/* + agent-skills/* -> $HOME/.agents/skills/* (includes spec, dev)
 //
-//   antigravity (root ~/.gemini/config; see docs/antigravity.md):
-//     skills/* + antigravity/skills/* -> skills/*  (includes /spec, /dev)
-//     antigravity/plugin/plugin.json  -> plugins/agent-kit/plugin.json
-//     generated rules/hooks           -> plugins/agent-kit/{rules/AGENTS.md,hooks.json}
+//   codex config root (${CODEX_HOME:-$HOME/.codex}; see docs/codex.md):
+//     generated rules/hooks     -> ${CODEX_HOME:-$HOME/.codex}/{AGENTS.md,hooks.json}
+//
+//   antigravity config root (~/.gemini/config; see docs/antigravity.md):
+//     antigravity/plugin/plugin.json -> plugins/agent-kit/plugin.json
+//     generated rules/hooks          -> plugins/agent-kit/{rules/AGENTS.md,hooks.json}
 //
 // The repository layout IS the desired state: no manifests, no lists. Entities
 // are symlinked, never copied; see lib/entities.mjs for the mapping and
@@ -55,10 +56,12 @@ Usage:
                                        prompts, AGENTS.md)
                         claude-code -> ~/.claude (skills, rules/, the
                                        agent-kit plugin, commands/, agents/)
-                        codex       -> ~/.agents/skills (shared skills)
-                                       + $CODEX_HOME or ~/.codex (rules/hooks)
-                        antigravity -> ~/.gemini/config (skills incl. /spec,
-                                       /dev + plugins/agent-kit rules/hooks)
+                        codex       -> ~/.agents/skills (shared skills incl.
+                                       spec, dev) + $CODEX_HOME or ~/.codex
+                                       (rules/hooks)
+                        antigravity -> ~/.agents/skills (shared skills incl.
+                                       spec, dev) + ~/.gemini/config
+                                       (plugins/agent-kit rules/hooks)
                         Core only; --profile core is optional.
                         --profile full is rejected before any changes.
   agent-kit update [--profile core]

@@ -14,21 +14,27 @@ git clone https://github.com/kaktusss123/agent-kit.git ~/src/agent-kit
 `export PATH="$HOME/.local/bin:$PATH"` в конфигурацию оболочки. После этого
 работают `agent-kit status`, `agent-kit update` и `agent-kit uninstall antigravity`.
 
-Antigravity загружает настройки из `~/.gemini/config`.
-Состояние владения хранится в `$XDG_STATE_HOME/agent-kit/links-antigravity.tsv`.
+Antigravity загружает общие навыки из `~/.agents/skills`, а настройки плагина —
+из `~/.gemini/config/plugins/agent-kit`. Состояние владения хранится в
+`$XDG_STATE_HOME/agent-kit/links-antigravity.tsv` (плагин) и
+`$XDG_STATE_HOME/agent-kit/links-agents-skills.tsv` (общие навыки `~/.agents/skills`,
+совместные с Codex). Симлинки навыков намеренно ставятся в `~/.agents/skills`, а не в
+`~/.gemini/config/skills`: в Antigravity `read_file` блокирует симлинки, выходящие из
+защищённого дерева `~/.gemini/`, а в `~/.agents/skills` симлинки работают напрямую и
+сохраняют редактирование исходников в репозитории `agent-kit` (например, через `reflect`).
 Примечание: `agy plugin list` может отображать только `Components: 1 rule`,
 даже когда `plugins/agent-kit/hooks.json` активно и блокирует `PreToolUse`.
 
 ## Что устанавливается
 
-| Путь в `~/.gemini/config` | Источник | Назначение |
+| Путь | Источник | Назначение |
 | --- | --- | --- |
-| `skills/<name>` | `<repo>/skills/<name>` | Все общие навыки (`git-task`, `specification`, `implementation`, `code-review`, и др.) |
-| `skills/spec` | `<repo>/antigravity/skills/spec` | Slash-команда `/spec` без префикса плагина |
-| `skills/dev` | `<repo>/antigravity/skills/dev` | Slash-команда `/dev` без префикса плагина |
-| `plugins/agent-kit/plugin.json` | `<repo>/antigravity/plugin/plugin.json` | Манифест плагина Antigravity |
-| `plugins/agent-kit/rules/AGENTS.md` | `<state>/generated-antigravity/<sha256>-AGENTS.md` | Объединённые `rules/antigravity.md` + `rules/AGENTS.md` |
-| `plugins/agent-kit/hooks.json` | `<state>/generated-antigravity/<sha256>-hooks.json` | `PreToolUse` routing guard (`antigravity/hook.ts`) |
+| `~/.agents/skills/<name>` | `<repo>/skills/<name>` | Все общие навыки (`git-task`, `specification`, `implementation`, `code-review`, и др.) |
+| `~/.agents/skills/spec` | `<repo>/agent-skills/spec` | Slash-команда `/spec` (общая с Codex) |
+| `~/.agents/skills/dev` | `<repo>/agent-skills/dev` | Slash-команда `/dev` (общая с Codex) |
+| `~/.gemini/config/plugins/agent-kit/plugin.json` | `<repo>/antigravity/plugin/plugin.json` | Манифест плагина Antigravity |
+| `~/.gemini/config/plugins/agent-kit/rules/AGENTS.md` | `<state>/generated-antigravity/<sha256>-AGENTS.md` | Объединённые `rules/antigravity.md` + `rules/AGENTS.md` |
+| `~/.gemini/config/plugins/agent-kit/hooks.json` | `<state>/generated-antigravity/<sha256>-hooks.json` | `PreToolUse` routing guard (`antigravity/hook.ts`) |
 
 Использование плагина для правил и hooks гарантирует отсутствие конфликтов с
 пользовательскими `~/.gemini/config/hooks.json` и `~/.gemini/config/AGENTS.md`,
@@ -48,10 +54,14 @@ Antigravity загружает настройки из `~/.gemini/config`.
 
 PATH-shim для `git` в `run_command` намеренно не инжектируется, чтобы не ломать
 Standard Sandbox Mode в других репозиториях (где каталог `agent-kit` недоступен
-внутри песочницы). Управляемые worktree создаются в `~/.agent-kit/tasks` вне
-рабочего каталога проекта, поэтому при первом `/spec` или `/dev` Antigravity
-запросит подтверждение (`BypassSandbox: true`) для `agent-kit task` и команд
-внутри worktree (либо добавьте правило для `~/.agent-kit/tasks` в `/permissions`).
+внутри песочницы). Если клон `agent-kit` лежит вне рабочего каталога проекта,
+симлинк `~/.local/bin/agent-kit` внутри песочницы будет битым (`command not found`),
+пока каталог клона не разрешён на чтение в Shared-правилах Antigravity
+(`read_file(<путь-к-agent-kit>/)`). Управляемые worktree создаются в
+`~/.agent-kit/tasks` вне рабочего каталога проекта, поэтому при первом `/spec`
+или `/dev` Antigravity запросит подтверждение (`BypassSandbox: true`) для
+`agent-kit task` и команд внутри worktree (либо добавьте правило для
+`~/.agent-kit/tasks` в `/permissions`).
 Для мутирующих команд всегда используйте абсолютные пути управляемого
 worktree, `git -C <worktree>` и `agent-kit task commit`.
 

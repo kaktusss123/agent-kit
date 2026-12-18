@@ -52,13 +52,15 @@ agent-kit uninstall
 | `claude-code/agents/*` | нет | `agents/*` |
 
 Корни можно изменить через `PI_AGENT_DIR` и `CLAUDE_CONFIG_DIR`.
-Общие и специальные навыки Codex из `skills/*` и `codex/skills/*` ставятся
-в `$HOME/.agents/skills`. Объединённые правила и hooks ставятся в
-`${CODEX_HOME:-$HOME/.codex}`. `CODEX_HOME` не переносит навыки.
+Общие навыки и точки входа `spec`/`dev` из `skills/*` и `agent-skills/*`
+ставятся в `$HOME/.agents/skills` (совместно для Codex и Antigravity).
+Объединённые правила и hooks Codex ставятся в `${CODEX_HOME:-$HOME/.codex}`.
+`CODEX_HOME` не переносит навыки.
 [Генерация файлов, владение и доверие Codex](codex.md).
 
-Antigravity ставит общие навыки, `/spec`, `/dev` и плагин `plugins/agent-kit`
-в `~/.gemini/config`. [Настройка Antigravity](antigravity.md).
+Antigravity использует те же навыки из `$HOME/.agents/skills`, а плагин
+`plugins/agent-kit` (правила и hooks) ставит в `~/.gemini/config`.
+[Настройка Antigravity](antigravity.md).
 
 Лаунчер `~/.local/bin/agent-kit` ссылается на `bin/agent-kit` выбранного клона.
 Этот каталог должен быть в `PATH`. Если место лаунчера занято чужим файлом
@@ -72,8 +74,9 @@ Antigravity ставит общие навыки, `/spec`, `/dev` и плаги�
 
 Установщик хранит записи в `${XDG_STATE_HOME:-$HOME/.local/state}/agent-kit`:
 `links.tsv` для Pi, `links-claude-code.tsv` для Claude Code,
-`links-codex.tsv` и `links-codex-skills.tsv` для двух корней Codex,
-`links-antigravity.tsv` для Antigravity.
+`links-codex.tsv` для конфигурации Codex, `links-antigravity.tsv` для плагина
+Antigravity и `links-agents-skills.tsv` для общих навыков `$HOME/.agents`
+(Codex и Antigravity; прежний `links-codex-skills.tsv` переносится автоматически).
 `hosts` содержит выбор сред, `command.tsv` содержит владение лаунчером.
 
 Операции удаления и перенаправления разрешены только для учтённой ссылки,

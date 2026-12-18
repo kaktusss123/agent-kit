@@ -18,6 +18,11 @@ import { dirname, basename, join, posix } from "node:path";
 import { die, lstatOrNull, resolveGitBinary, statOrNull } from "./io.mjs";
 
 export const HOSTS = ["pi", "claude-code", "codex", "antigravity"];
+export const SHARED_SKILLS_HOSTS = ["codex", "antigravity"];
+
+export function usesSharedSkills(host) {
+	return SHARED_SKILLS_HOSTS.includes(host);
+}
 
 // A recorded destination must name exactly the path it appears to name: no
 // traversal, no control characters that a line-based record cannot carry, and
@@ -127,15 +132,25 @@ export function resolvePaths(entryPath) {
 		launcher: join(home, ".local", "bin", "agent-kit"),
 		linkStateFile,
 		hostContexts(host) {
-			if (!isKnownHost(host)) die(`unknown host: ${host}`);
+			if (!isKnownHost(host)) die(`unknown host: '${host}'`);
 			if (host === "codex") return [
 				{ host, scope: "config", root: codexRoot, repo, stateDir, stateFile: linkStateFile(host) },
-				{ host, scope: "skills", root: sharedRoot, repo, stateDir, stateFile: linkStateFile("codex-skills") },
 			];
 			if (host === "antigravity") return [
-				{ host, root: antigravityRoot, repo, stateDir, stateFile: linkStateFile(host) },
+				{ host, scope: "config", root: antigravityRoot, repo, stateDir, stateFile: linkStateFile(host) },
 			];
 			return [{ host, root: host === "pi" ? piRoot : claudeRoot, repo, stateFile: linkStateFile(host) }];
+		},
+		sharedSkillsContext() {
+			return {
+				host: "agents",
+				scope: "skills",
+				root: sharedRoot,
+				repo,
+				stateDir,
+				stateFile: linkStateFile("agents-skills"),
+				legacyStateFile: linkStateFile("codex-skills"),
+			};
 		},
 		hostContext(host) {
 			return this.hostContexts(host)[0];

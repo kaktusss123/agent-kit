@@ -63,10 +63,10 @@ agent-kit status
 
 Pi получает весь набор расширений и промптов. Claude Code получает навыки,
 правила, команды `/spec` и `/dev`, определения субагентов и плагин с hooks.
-Codex получает навыки, объединённые правила, `$spec` / `$dev` и hooks,
-но не расширения Pi. Antigravity получает общие навыки, `/spec` и `/dev`,
-а также плагин `agent-kit` с объединёнными правилами и `PreToolUse` guard
-в `~/.gemini/config`. У всех сред общее ядро `agent-kit task`; гарантии
+Codex получает общие навыки и `$spec`/`$dev` в `~/.agents/skills`, а объединённые
+правила и hooks — в `~/.codex` (без расширений Pi). Antigravity использует те же
+навыки в `~/.agents/skills` (включая `/spec` и `/dev`) и получает плагин
+`agent-kit` с объединёнными правилами и `PreToolUse` guard в `~/.gemini/config`. У всех сред общее ядро `agent-kit task`; гарантии
 делегирования различаются. См. [установку](docs/installation.md),
 [ограничения Codex](docs/codex.md) и [настройку Antigravity](docs/antigravity.md).
 
