@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, test } from 'node:test';
@@ -35,6 +35,9 @@ function fresh() {
 
 function ok(proc) { assert.equal(proc.status, 0, proc.stdout + proc.stderr); }
 function text(path) { return readFileSync(path, 'utf8'); }
+function entryExists(path) {
+  try { lstatSync(path); return true; } catch { return false; }
+}
 
 test('Antigravity install links skills into ~/.agents/skills and plugin into ~/.gemini/config without touching foreign config', () => {
   const f = fresh();
@@ -164,12 +167,27 @@ test('upgrade prunes legacy ~/.gemini/config/skills links and migrates links-cod
   ok(f.cli(['install']));
   assert.ok(!existsSync(join(f.state, 'links-codex-skills.tsv')));
   assert.ok(existsSync(join(f.state, 'links-agents-skills.tsv')));
-  assert.ok(!existsSync(join(f.config, 'skills/git-task')));
-  assert.ok(!existsSync(join(f.config, 'skills/spec')));
+  assert.ok(!entryExists(join(f.config, 'skills/git-task')));
+  assert.ok(!entryExists(join(f.config, 'skills/spec')));
   assert.equal(readlinkSync(join(f.config, 'skills/custom')), '/foreign/custom');
   assert.equal(readlinkSync(join(f.shared, 'skills/spec')), join(f.kit, 'agent-skills/spec'));
   assert.equal(readlinkSync(join(f.shared, 'skills/dev')), join(f.kit, 'agent-skills/dev'));
   assert.equal(readlinkSync(join(f.shared, 'skills/git-task')), join(f.kit, 'skills/git-task'));
+});
+
+test('uninstalling codex from a legacy codex+antigravity state migrates links-codex-skills.tsv while keeping shared skills', () => {
+  const f = fresh();
+  mkdirSync(join(f.shared, 'skills'), { recursive: true });
+  mkdirSync(f.state, { recursive: true });
+  const gitTask = join(f.kit, 'skills/git-task');
+  symlinkSync(gitTask, join(f.shared, 'skills/git-task'));
+  writeFileSync(join(f.state, 'hosts'), 'codex\nantigravity\n');
+  writeFileSync(join(f.state, 'links-codex-skills.tsv'), `skills/git-task\t${gitTask}\n`);
+
+  ok(f.cli(['uninstall', 'codex']));
+  assert.ok(!existsSync(join(f.state, 'links-codex-skills.tsv')));
+  assert.ok(existsSync(join(f.state, 'links-agents-skills.tsv')));
+  assert.equal(readlinkSync(join(f.shared, 'skills/git-task')), gitTask);
 });
 
 test('resolveStableNodePath prefers Homebrew bin symlink over versioned Cellar path', () => {

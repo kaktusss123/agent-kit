@@ -355,11 +355,11 @@ export function uninstallHosts(paths, namedHosts) {
 	}
 	if (targets.some(usesSharedSkills)) {
 		const shared = paths.sharedSkillsContext();
+		migrateSharedSkillsState(shared);
 		if (remaining.some(usesSharedSkills)) {
 			const keptBy = remaining.filter(usesSharedSkills).join(", ");
 			msg(`Keeping shared skills (${shared.root}: still used by ${keptBy})`);
 		} else {
-			migrateSharedSkillsState(shared);
 			msg(`Uninstalling (${shared.host} ${shared.scope} root: ${shared.root}):`);
 			uninstall(shared);
 		}
