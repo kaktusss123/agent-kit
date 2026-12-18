@@ -45,5 +45,15 @@ describe("host-independent managed write guard", () => {
         taskRoot: fx.taskRoot,
       }),
     ).toBeUndefined();
+
+    // External linked worktree (OTHER_LINKED_WORKTREE) is allowed even while a
+    // managed worktree exists for the same repo (where fx.primary is blocked).
+    expect(
+      guardManagedWriteTarget(
+        join(fx.otherWorktree, "README.md"),
+        fx.otherWorktree,
+        { taskRoot: fx.taskRoot },
+      ),
+    ).toBeUndefined();
   });
 });

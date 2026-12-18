@@ -9,7 +9,7 @@ Main owns discovery: intent, user conversation, product and design decisions, sy
 
 Work per `skill://git-task` (Claude Code contracts: its `references/claude-code/`):
 
-- Resolve or continue the task identity, and establish the canonical managed worktree(s) with `agent-kit task ensure` before substantive repository analysis.
+- Check `agent-kit task status` first: if the target repository is already a linked worktree (`isLinkedWorktree: true`) on a non-protected branch (not `main`/`master`/`develop` and not detached `HEAD`), reuse it directly on its branch without asking for a ticket or creating a second worktree. Otherwise resolve or continue the task identity, and establish the canonical managed worktree(s) with `agent-kit task ensure` before substantive repository analysis.
 - Once the worktree exists, repository evidence comes from the managed worktree: read files and run inspection commands by its explicit absolute path, or give bounded research subagents (Agent tool, `Explore` agent type) that path as their only root. The dirty source checkout is no longer repository evidence for this task, and this session's cwd does not change.
 - Use `skill://system-understanding`, `skill://engineering-research`, `skill://code-archaeology`, or `skill://prototype` as the task demands, and `skill://specification` for facts-and-decisions discovery and the final contract.
 

@@ -42,6 +42,11 @@ If a required deterministic capability is missing on this install (tool absent, 
 
 ## Identity resolution
 
+First check whether the target repository checkout is already a linked worktree (`task_status` / `agent-kit task status` reports `isLinkedWorktree: true`, i.e. `MANAGED_TASK_WORKTREE` or `OTHER_LINKED_WORKTREE`, such as a worktree created by the session host or user):
+
+- If `isLinkedWorktree: true` on a non-protected branch (`branch` is non-empty and not `main`/`master`/`develop`): use that linked worktree and its branch directly — do not ask for a ticket, do not ask for `base_ref`, and do not create a second worktree with `ensure_task_repo`. Single-writer discipline and `skill://git-commit` checkpoints still apply.
+- Otherwise (`PRIMARY_CHECKOUT` with `isLinkedWorktree: false`, a linked worktree on a protected branch `main`/`master`/`develop` or detached `HEAD`, or when adding another repository that is not already a reusable linked worktree) — resolve task identity below and materialize a managed worktree.
+
 Never invent a ticket. Resolve in order:
 
 1. User named a branch → use it exactly; reuse its existing task workspace if one exists.
@@ -57,7 +62,7 @@ Never invent a ticket. Resolve in order:
 
 ## Establish the worktree
 
-Establish a canonical managed worktree for each repository that the task will write, through the task-workspace runtime; never treat the primary (source) checkout as the task's write target. Inspect the runtime's self-describing facts about the input repository and never mutate that input checkout. Handle ambiguity by asking, never by forcing.
+If the target checkout is already a linked worktree (`isLinkedWorktree: true`, `MANAGED_TASK_WORKTREE` or `OTHER_LINKED_WORKTREE`) on a non-protected branch (not `main`/`master`/`develop` and not detached `HEAD`), reuse that linked worktree directly as the task's write target without creating a second worktree. Otherwise establish a canonical managed worktree for each repository that the task will write, through the task-workspace runtime; never treat the primary (source) checkout as the task's write target. Inspect the runtime's self-describing facts about the input repository and never mutate that input checkout. Handle ambiguity by asking, never by forcing.
 
 The primary checkout is never used for task-generated mutation: while a task workspace exists for a repository, the deterministic mutation guard blocks tracked-file writes and mutating git commands aimed outside the managed worktree (typical routing mistakes — not a security boundary), and primary-checkout commits are rejected. This is protection, not an obstacle to route around.
 
@@ -91,7 +96,7 @@ Research subagents are bounded helpers (spawned with `role=explore`; in Claude C
 
 ## /dev
 
-Main is the task controller: it owns task intent, user decisions, orchestration, review, and integration. Managed task worktrees are mandatory for every task-generated write — never mutate the primary checkout. Delegation to a RepoOwner is by need, not mandatory on every change; enforce at most one active writer (Main or a live RepoOwner) per physical worktree, including path aliases. Distinct managed worktrees of the same repository (canonical plus named secondary lanes for `skill://arena`, `skill://swarm`, or independent parallel implementation slices) may have independent concurrent owners.
+Main is the task controller: it owns task intent, user decisions, orchestration, review, and integration. Task-generated writes must land in a linked worktree (an existing linked worktree when the repository is already checked out as one, or a canonical managed worktree created by the runtime) — never mutate the primary checkout. Delegation to a RepoOwner is by need, not mandatory on every change; enforce at most one active writer (Main or a live RepoOwner) per physical worktree, including path aliases. Distinct managed worktrees of the same repository (canonical plus named secondary lanes for `skill://arena`, `skill://swarm`, or independent parallel implementation slices) may have independent concurrent owners.
 
 When implementation begins, reuse the existing canonical worktrees and load the task's `SPEC.md` when present. Choose direct Main edits versus RepoOwner delegation based on the work:
 
