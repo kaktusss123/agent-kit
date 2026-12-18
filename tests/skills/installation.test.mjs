@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { stripShimFromPath } from '../../extensions/task-workspace/cli.ts';
 
 const repo = resolve(import.meta.dirname, '../..');
-const portable = ['arena', 'swarm', 'correct', 'reflect', 'benchmark-checklist', 'formal-verification', 'modernize', 'full-send', 'council'];
+const portable = ['arena', 'swarm', 'correct', 'reflect', 'catch-up', 'benchmark-checklist', 'formal-verification', 'modernize', 'full-send', 'council'];
 
 test('normal installation discovers portable workflows for all hosts and the reminder only for Pi', () => {
   const root = mkdtempSync(join(tmpdir(), 'workflow-install-'));
